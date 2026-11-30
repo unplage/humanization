@@ -5,14 +5,14 @@ DeepViscosity (Kalejaye et al., *mAbs* 2025; official code `Lailabcode/DeepVisco
 
 **Important**: DeepViscosity is *sequence-based*, not structure-based. It does
 not accept a PDB. DeepSP CNNs predict 30 spatial descriptors from an
-IMGT-aligned Fv sequence, then 102 ANNs output `P(high viscosity)` at 150
-mg/mL, pH 6.0. `Prob_Mean >= 0.5` means High viscosity. The value is a
-probability, not cP.
+IMGT-aligned Fv sequence, then 102 ANNs output a high-viscosity score at 150
+mg/mL, pH 6.0. `Prob_Mean >= 0.5` is classified High and `< 0.5` Low. The
+ensemble mean is not calibrated to experimental probability, and it is not cP.
 
 ## Setup
 
 ```bash
-# download model + weights (MIT code; kept in a gitignored directory, 27 MB)
+# download the pinned model + weights (MIT code; gitignored directory, 27 MB)
 python3 tools/viscosity/setup_deepviscosity.py
 
 # create the dedicated conda env with TensorFlow 2.11 / Keras 2.11 (≈1–2 GB)
@@ -43,31 +43,36 @@ python3 tools/viscosity/viscosity_predictor.py \
     --fasta combined.fasta --prepare-only --output outputs/viscosity
 ```
 
-FASTA records are grouped by antibody name (`>mAb_A.H`/`>mAb_A.L`, `>mAb_A_VH`,
-or `>VH|mAb_A|...`). Both chains are required; VHH/single-chain inputs are
-rejected because the model was trained on Fab Fv sequences.
+FASTA records are grouped by antibody name (`>mAb_A.H`/`>mAb_A.L`,
+`>mAb_A_HC`/`>mAb_A_LC`, `>mAb_A heavy chain`/`>mAb_A light chain`, or
+`>VH|mAb_A|...`). For two unlabelled records, the longer sequence is treated as
+VH. Both chains are required; VHH/single-chain inputs are rejected because the
+model was trained on Fab Fv sequences. Names are sanitized before being passed
+to the upstream predictor and mapped back in the report.
 
 ## Output
 
 - text on stdout, plus `<stem>_viscosity.{txt,json,md,csv}`
-- JSON contains `prob_mean`, `prob_std`, viscosity class and all 30 DeepSP descriptors per antibody.
+- JSON contains `prob_mean`, `prob_std`, viscosity class, all 30 DeepSP
+  descriptors, model commit, environment versions, status and warnings.
 - CSV contains Prob_Mean/Prob_Std/class plus SAP_pos_Fv, SCM_neg_Fv, SCM_pos_Fv.
 
-Reports record model/version, conditions, conda env and warnings. Cite
-Kalejaye et al., *mAbs* 2025, DOI 10.1080/19420862.2025.2483944.
+Reports record the pinned model commit, TensorFlow/Keras/ANARCI/Biopython
+versions, conditions, conda env and warnings. `status` is `ok`, `partial`
+(some antibodies missing), `error`, or `empty`. Cite Kalejaye et al., *mAbs*
+2025, DOI 10.1080/19420862.2025.2483944.
 
-## Comparison with WeMol
-
-This tool reports the same quantity as WeMol's `Viscosity (DeepViscosity)`:
-`Prob_Mean` (the ensemble mean probability of high viscosity), with the same
-0.5 class threshold. Run your own VH/VL sequences and compare the resulting
-probabilities with your WeMol report.
+The setup script pins commit `bf7a500da445b93c7f2546a3fa62062ac10e4fc0`
+(SHA-256 `6209f9e6dbf452d25c0bd799b70d304f94fbcb4d1f19a3cc5762116fca446dff`).
+The upstream predictor calls ANARCI via `os.system`; the wrapper checks that
+the `ANARCI` executable exists in the conda env before running and warns when
+a requested antibody has no output row.
 
 ## Caveats
 
 - The output is a binary class at 150 mg/mL in histidine buffer, pH 6.0, not
-  a continuous viscosity; WeMol's `Viscosity (DeepViscosity)` value is the
-  same `Prob_Mean` (Low when <= 0.5).
+  a continuous viscosity. `Prob_Mean` is an uncalibrated ensemble score, not
+  an experimental probability.
 - Fv sequence only: cannot model isotype, Fc, glycan or formulation excipients.
 - Low sequence diversity among relatives can mislead the ensemble (see paper).
 - Experimental viscosity/AC-SINS/BVP remains necessary.

@@ -54,6 +54,33 @@ def test_grouping_and_names():
     check(all(g["H"] and g["L"] for g in groups.values()), "missing chains")
 
 
+def test_chain_parsing_and_safe_names():
+    check(vp.name_of("mAb_A heavy chain") == "mAb_A", "heavy chain name")
+    check(vp.name_of("mAb_A_HC") == "mAb_A", "HC name")
+    check(vp.name_of("VH|mAb_A|desc") == "mAb_A", "pipe name")
+    check(vp.infer_chain("mAb_A heavy chain", VH_A) == "H", "heavy chain token")
+    check(vp.infer_chain("mAb_A_LC", VL_A) == "L", "LC token")
+    check(vp.infer_chain("VH|mAb_A|desc", VH_A) == "H", "pipe token")
+    check(vp.infer_chain("mAb_A", VH_A) == "H", "VH prefix fallback")
+    check(vp.infer_chain("mAb_A", VL_A) == "L", "VL prefix fallback")
+    mapping = vp.safe_names(["mAb_A", "mAb B", "mAb_B"])
+    check(mapping["mAb_A"] == "mAb_A", "valid name unchanged")
+    check(mapping["mAb B"] != "mAb B", "invalid name sanitized")
+    check(len(set(mapping.values())) == 3, "safe names unique")
+
+
+def test_chain_grouping_with_space_headers():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "q.fasta")
+        with open(path, "w") as handle:
+            handle.write(">mAb_A heavy chain\n%s\n>mAb_A light chain\n%s\n" % (VH_A, VL_A))
+            handle.write(">mAb_B_HC\n%s\n>mAb_B_LC\n%s\n" % (VH_B, VL_B))
+        groups = vp.group_records(vp.parse_fasta(path))
+    check(sorted(groups) == ["mAb_A", "mAb_B"], "unexpected names: %s" % sorted(groups))
+    check(groups["mAb_A"]["H"] == VH_A and groups["mAb_A"]["L"] == VL_A, "mAb_A grouping")
+    check(groups["mAb_B"]["H"] == VH_B and groups["mAb_B"]["L"] == VL_B, "mAb_B grouping")
+
+
 def test_prepare_only_writes_input_csv():
     with tempfile.TemporaryDirectory() as tmp:
         fasta = os.path.join(tmp, "q.fasta")
@@ -92,6 +119,33 @@ def test_csv_parsers_and_report():
     check(report["antibodies"]["mAb_A"]["deepsp_descriptors"]["SAP_pos_Fv"] == 1.2, "descriptor parse")
 
 
+def test_report_partial_and_threshold_boundary():
+    with tempfile.TemporaryDirectory() as tmp:
+        classes = os.path.join(tmp, "DeepViscosity_classes.csv")
+        with open(classes, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Name", "Prob_Mean", "Prob_Std", "DeepViscosity_classes"])
+            writer.writerow(["mAb_A", "0.50", "0.05", "1"])
+        parsed = vp.read_csv(classes)
+    args = type("Args", (), {"fasta": "q.fasta", "conda_env": "deepviscosity"})()
+    groups = {"mAb_A": {"H": VH_A, "L": VL_A}, "mAb_B": {"H": VH_B, "L": VL_B}}
+    report = vp.build_report(groups, parsed, [], None, args)
+    check(report["antibodies"]["mAb_A"]["viscosity_class"] == "High", "0.50 should be High")
+    check(report["status"] == "partial", "missing mAb_B should be partial")
+    check(any("mAb_B" in warning for warning in report["warnings"]), "missing antibody warning")
+    check(report["model_commit"] is None, "model commit defaults to unknown")
+
+
+def test_setup_pins_known_commit():
+    spec = importlib.util.spec_from_file_location("setup_deepviscosity", os.path.join(TOOL, "setup_deepviscosity.py"))
+    assert spec is not None and spec.loader is not None
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    check(setup.DEFAULT_COMMIT == "bf7a500da445b93c7f2546a3fa62062ac10e4fc0", "unexpected pinned commit")
+    check(len(setup.DEFAULT_SHA256) == 64, "SHA-256 length")
+    check(setup.DEFAULT_COMMIT in setup.DEFAULT_URL, "URL should pin commit")
+
+
 def test_model_run_if_installed():
     if not vp.repo_ok(vp.DEFAULT_DIR) or not vp.env_ok(vp.DEFAULT_ENV):
         print("SKIP: DeepViscosity repo or conda env not available")
@@ -107,8 +161,10 @@ def test_model_run_if_installed():
 
 
 def run_all_tests():
-    tests = [test_grouping_and_names, test_prepare_only_writes_input_csv,
-             test_csv_parsers_and_report, test_model_run_if_installed]
+    tests = [test_grouping_and_names, test_chain_parsing_and_safe_names,
+             test_chain_grouping_with_space_headers, test_prepare_only_writes_input_csv,
+             test_csv_parsers_and_report, test_report_partial_and_threshold_boundary,
+             test_setup_pins_known_commit, test_model_run_if_installed]
     passed = failed = 0
     for test in tests:
         try:

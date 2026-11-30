@@ -5,9 +5,11 @@ Instability Index follows Guruprasad et al. (1990) and is computed with
 Biopython. Protein-Sol follows Hebditch et al. (2017) and is executed through
 the optional GPLv3 Perl package installed by setup_protein_sol.py.
 
-WeMol compatibility: Instability Index is reported for the concatenated Fv
-(VH+VL); Protein-Sol is reported per chain and as the mean of the VH/VL
-scaled solubility values.
+Risk aggregation uses the worst chain rather than an averaged Fv value:
+Instability Index risk is High when any chain is above 40, and Protein-Sol
+risk is High when any chain is below 0.45 (the published population average
+PopAvrSol). Per-chain values, the mean and the concatenated-Fv prediction are
+still reported for reference.
 """
 
 from __future__ import annotations
@@ -26,15 +28,22 @@ from typing import Dict, List, Optional, Tuple
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_PS_DIR = os.path.join(ROOT, "tools", "developability", "external", "protein_sol")
 DEFAULT_OUTPUT = os.path.join(ROOT, "outputs", "developability")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 II_HIGH = 40.0
-PS_LOW = 0.58
+PS_LOW = 0.45
 STANDARD_AA = set("ACDEFGHIKLMNPQRSTVWY")
-VH_STARTS = {"EVQL", "QVQL", "EVKL", "QVTL", "QMQL", "QITL", "DVQL", "QLQL", "QSVE", "QSLE", "VQLV", "QSVQ", "EVQM"}
-VL_STARTS = {"DIQM", "DIVM", "EIVL", "EIQM", "DIVL"}
-H_RE = re.compile(r"(?:^|[|_.\s-])(VHH|VH|HEAVY|H)(?:[|_.\s-]|$)", re.I)
-L_RE = re.compile(r"(?:^|[|_.\s-])(VL|VK|LIGHT|KAPPA|LAMBDA|L)(?:[|_.\s-]|$)", re.I)
-SUFFIX_RE = re.compile(r"(?:[|_.\s-]?(?:VHH|VH|VL|HEAVY|LIGHT|H|L))$", re.I)
+CHAIN_TOKEN = r"(?:VHH|VH|VL|VK|HC|LC|HEAVY|LIGHT|KAPPA|LAMBDA|H|L)"
+CHAIN_SUFFIX_RE = re.compile(r"(?:^|[._\-\s])(%s)(?:[._\-\s]CHAIN)?$" % CHAIN_TOKEN, re.I)
+VH_STARTS = {
+    "EVQL", "QVQL", "EVKL", "QVTL", "QMQL", "QITL", "DVQL", "QLQL", "QSVE",
+    "QSLE", "VQLV", "QSVQ", "EVQM", "QVHL", "QHQL", "EVHL", "QVKL", "QIQL",
+    "QVQM", "EVQV", "QVQV", "EVKQ", "QVKQ", "EVTL", "QMTL", "DVQM", "QLEV",
+    "QLQV",
+}
+VL_STARTS = {
+    "DIQM", "DIVM", "EIVL", "EIQM", "DIVL", "DIQL", "DIVT", "DIVV", "DIEL",
+    "EIVM", "QIVL", "QSVL", "SYVL", "SYEL", "QSAL", "QSVM", "SSEL",
+}
 
 
 def parse_fasta_records(path: str) -> List[Tuple[str, str]]:
@@ -63,52 +72,131 @@ def clean_sequence(seq: str, label: str) -> str:
     invalid = sorted(set(cleaned) - STANDARD_AA)
     if invalid:
         raise ValueError("non-standard residues in %s: %s" % (label, ",".join(invalid)))
-    if len(cleaned) < 20:
-        raise ValueError("sequence too short in %s (%d aa)" % (label, len(cleaned)))
+    if len(cleaned) < 21:
+        raise ValueError("sequence too short in %s (%d aa; need >=21 for Protein-Sol windows)" % (label, len(cleaned)))
     return cleaned
 
 
-def infer_chain(header: str, seq: str) -> str:
-    upper = header.upper()
-    if H_RE.search(upper):
+def chain_from_token(token: str) -> Optional[str]:
+    token = token.upper()
+    if token in {"VHH", "VH", "HC", "HEAVY", "H"}:
         return "H"
-    if L_RE.search(upper):
+    if token in {"VL", "VK", "LC", "LIGHT", "KAPPA", "LAMBDA", "L"}:
         return "L"
+    return None
+
+
+def chain_from_header(header: str) -> Optional[str]:
+    if "|" in header:
+        parts = [part.strip() for part in header.split("|")]
+        if parts:
+            chain = chain_from_token(parts[0])
+            if chain:
+                return chain
+    match = CHAIN_SUFFIX_RE.search(header)
+    if match:
+        return chain_from_token(match.group(1))
+    return None
+
+
+def chain_from_prefix(seq: str) -> Optional[str]:
     prefix = seq[:4]
     if prefix in VH_STARTS:
         return "H"
     if prefix in VL_STARTS:
         return "L"
-    return "H" if len(seq) > 200 else "L"
+    return None
+
+
+def infer_chain(header: str, seq: str) -> Optional[str]:
+    return chain_from_header(header) or chain_from_prefix(seq)
 
 
 def base_name(header: str) -> str:
     if "|" in header:
         parts = [part.strip() for part in header.split("|")]
-        if parts and parts[0].upper() in {"VH", "VL", "VHH", "H", "L"}:
+        if parts and chain_from_token(parts[0]):
             return parts[1] if len(parts) > 1 else parts[0]
         return parts[0]
-    stripped = SUFFIX_RE.sub("", header.strip()).strip()
+    stripped = CHAIN_SUFFIX_RE.sub("", header).strip(" ._-")
     return stripped or header.strip()
 
 
+def assign_chains(entries: List[dict], name: str) -> None:
+    unknown = [entry for entry in entries if not entry["chain"]]
+    if not unknown:
+        return
+    known = [entry for entry in entries if entry["chain"]]
+    if len(entries) == 1:
+        unknown[0]["chain"] = "H"
+        return
+    if len(entries) == 2:
+        if len(unknown) == 2:
+            if len(entries[0]["seq"]) >= len(entries[1]["seq"]):
+                entries[0]["chain"], entries[1]["chain"] = "H", "L"
+            else:
+                entries[0]["chain"], entries[1]["chain"] = "L", "H"
+        else:
+            unknown[0]["chain"] = "L" if known[0]["chain"] == "H" else "H"
+        return
+    known_chains = {entry["chain"] for entry in known}
+    unknown.sort(key=lambda entry: len(entry["seq"]), reverse=True)
+    for entry in unknown:
+        if "H" not in known_chains:
+            entry["chain"] = "H"
+            known_chains.add("H")
+        else:
+            entry["chain"] = "L"
+
+
 def group_sequences(records: List[Tuple[str, str]]) -> Dict[str, Dict[str, Optional[str]]]:
-    groups: Dict[str, Dict[str, Optional[str]]] = {}
+    raw_groups: Dict[str, List[dict]] = {}
     for header, raw_seq in records:
         if not raw_seq:
             print("WARNING: empty sequence for %s" % header, file=sys.stderr)
             continue
-        chain = infer_chain(header, raw_seq)
         seq = clean_sequence(raw_seq, header)
         name = base_name(header)
-        entry = groups.setdefault(name, {"H": None, "L": None})
-        if entry[chain] is not None:
-            print("WARNING: duplicate %s chain for %s; keeping first" % (chain, name), file=sys.stderr)
-            continue
-        entry[chain] = seq
-    if not groups:
+        chain = chain_from_header(header) or chain_from_prefix(seq)
+        raw_groups.setdefault(name, []).append({"header": header, "seq": seq, "chain": chain})
+    if not raw_groups:
         raise ValueError("no usable sequences found")
+
+    groups: Dict[str, Dict[str, Optional[str]]] = {}
+    for name, entries in raw_groups.items():
+        assign_chains(entries, name)
+        entry: Dict[str, Optional[str]] = {"H": None, "L": None}
+        for item in entries:
+            chain = item["chain"]
+            if chain not in ("H", "L"):
+                print("WARNING: cannot assign chain for %s (%s); skipping" % (name, item["header"]), file=sys.stderr)
+                continue
+            if entry[chain] is not None:
+                print("WARNING: duplicate %s chain for %s; keeping first" % (chain, name), file=sys.stderr)
+                continue
+            entry[chain] = item["seq"]
+        groups[name] = entry
     return groups
+
+
+def safe_names(names: List[str]) -> Dict[str, str]:
+    used = set()
+    mapping: Dict[str, str] = {}
+    for index, name in enumerate(names):
+        if re.fullmatch(r"[A-Za-z0-9_-]+", name or ""):
+            candidate = name
+        else:
+            candidate = "q%d" % index
+        if candidate in used:
+            base = "q%d" % index
+            candidate = base
+            suffix = 1
+            while candidate in used:
+                candidate = "%s_%d" % (base, suffix)
+                suffix += 1
+        used.add(candidate)
+        mapping[name] = candidate
+    return mapping
 
 
 def compute_instability(seq: str) -> float:
@@ -147,7 +235,9 @@ def parse_prediction_file(path: str) -> Dict[str, Dict[str, float]]:
             parts = [part.strip() for part in line.rstrip("\n").split(",")]
             if len(parts) < 6:
                 continue
-            query_id = parts[1].lstrip(">")
+            query_id = parts[1].lstrip(">").strip()
+            if not query_id:
+                continue
             try:
                 predictions[query_id] = {
                     "percent_sol": float(parts[2]),
@@ -165,14 +255,16 @@ def run_protein_sol(groups: Dict[str, Dict[str, Optional[str]]], ps_dir: str) ->
     if not ok:
         return None, reason
 
+    name_map = safe_names(list(groups))
     records: List[Tuple[str, str]] = []
     for name, entry in groups.items():
+        query_id = name_map[name]
         if entry["H"] and entry["L"]:
-            records.append(("%s_FV" % name, entry["H"] + entry["L"]))
+            records.append(("%s_FV" % query_id, entry["H"] + entry["L"]))
         for chain in ("H", "L"):
             seq = entry[chain]
             if seq:
-                records.append(("%s_%s" % (name, chain), seq))
+                records.append(("%s_%s" % (query_id, chain), seq))
 
     workdir = tempfile.mkdtemp(prefix="developability_ps_")
     try:
@@ -198,28 +290,45 @@ def run_protein_sol(groups: Dict[str, Dict[str, Optional[str]]], ps_dir: str) ->
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
             return None, "Protein-Sol failed (exit %d): %s" % (result.returncode, detail[:500])
-        predictions = parse_prediction_file(os.path.join(workdir, "seq_prediction.txt"))
+        prediction_path = os.path.join(workdir, "seq_prediction.txt")
+        if not os.path.isfile(prediction_path):
+            return None, "Protein-Sol did not produce seq_prediction.txt"
+        try:
+            predictions = parse_prediction_file(prediction_path)
+        except (OSError, ValueError) as exc:
+            return None, "Protein-Sol prediction parse failed: %s" % exc
+        if not predictions:
+            return None, "Protein-Sol produced no prediction records"
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
     output: Dict[str, dict] = {}
     for name in groups:
-        fv = predictions.get("%s_FV" % name)
+        query_id = name_map[name]
+        fv = predictions.get("%s_FV" % query_id)
         chain_values = []
+        chain_risk = {}
         per_chain = {}
         for chain in ("H", "L"):
-            value = predictions.get("%s_%s" % (name, chain))
+            value = predictions.get("%s_%s" % (query_id, chain))
             per_chain[chain] = value
             if value is not None:
                 chain_values.append(value["scaled_sol"])
-        mean_scaled = round(sum(chain_values) / len(chain_values), 3) if chain_values else None
+                chain_risk[chain] = "High" if value["scaled_sol"] < PS_LOW else "Low"
         if fv is None and not chain_values:
             continue
+        mean_scaled = round(sum(chain_values) / len(chain_values), 3) if chain_values else None
+        min_scaled = round(min(chain_values), 3) if chain_values else None
+        risk = None if min_scaled is None else ("High" if min_scaled < PS_LOW else "Low")
         output[name] = {
+            "protein_sol_id": query_id,
             "fv": fv,
             "chains": per_chain,
+            "chain_risk": chain_risk,
             "mean_scaled_sol": mean_scaled,
-            "risk": None if mean_scaled is None else ("High" if mean_scaled < PS_LOW else "Low"),
+            "min_scaled_sol": min_scaled,
+            "risk": risk,
+            "risk_basis": "worst_chain",
         }
     return output, None
 
@@ -228,21 +337,29 @@ def build_report(groups: Dict[str, Dict[str, Optional[str]]], ps_results: Option
     antibodies: Dict[str, dict] = {}
     for name, entry in groups.items():
         chain_ii = {}
+        chain_risk = {}
         present: List[str] = []
         for chain in ("H", "L"):
             seq = entry[chain]
             if seq:
-                chain_ii[chain] = round(compute_instability(seq), 3)
+                value = round(compute_instability(seq), 3)
+                chain_ii[chain] = value
+                chain_risk[chain] = "High" if value > II_HIGH else "Low"
                 present.append(seq)
         fv_seq = "".join(present)
         fv_ii = round(compute_instability(fv_seq), 3)
+        fv_risk = "High" if fv_ii > II_HIGH else "Low"
+        overall_risk = "High" if any(risk == "High" for risk in chain_risk.values()) else "Low"
         antibodies[name] = {
-            "type": "fab" if entry["H"] and entry["L"] else "vhh",
+            "type": "fab" if entry["H"] and entry["L"] else ("vhh" if entry["H"] else "light_chain"),
             "length": {"H": len(entry["H"]) if entry["H"] else 0, "L": len(entry["L"]) if entry["L"] else 0},
             "instability_index": {
                 "chains": chain_ii,
+                "chain_risk": chain_risk,
                 "fv": fv_ii,
-                "risk": "High" if fv_ii > II_HIGH else "Low",
+                "fv_risk": fv_risk,
+                "risk": overall_risk,
+                "risk_basis": "worst_chain",
             },
             "protein_sol": ps_results.get(name) if ps_results else None,
         }
@@ -250,6 +367,20 @@ def build_report(groups: Dict[str, Dict[str, Optional[str]]], ps_results: Option
     warnings = []
     if ps_error:
         warnings.append(ps_error)
+    missing_ps: List[str] = []
+    if ps_results is not None:
+        missing_ps = [name for name in groups if not ps_results.get(name)]
+        if missing_ps:
+            warnings.append("Protein-Sol missing for: %s" % ", ".join(missing_ps))
+    if ps_results is None:
+        status = "skipped" if ps_error and "skipped" in ps_error else "unavailable"
+    elif not ps_results:
+        status = "unavailable"
+    elif missing_ps:
+        status = "partial"
+    else:
+        status = "ok"
+
     try:
         import Bio
         bio_version = Bio.__version__
@@ -259,20 +390,20 @@ def build_report(groups: Dict[str, Dict[str, Optional[str]]], ps_results: Option
         "analysis_type": "sequence",
         "tool": "tools/developability/property_predictors.py v%s" % VERSION,
         "input_fasta": fasta_path,
-        "thresholds": {"instability_index_high_above": II_HIGH, "protein_sol_scaled_low_below": PS_LOW},
+        "thresholds": {
+            "instability_index_high_above": II_HIGH,
+            "protein_sol_scaled_low_below": PS_LOW,
+            "risk_aggregation": "worst_chain",
+        },
         "methods": {
-            "instability_index": "Guruprasad 1990 dipeptide weights via Biopython ProteinAnalysis; WeMol uses concatenated Fv",
-            "protein_sol": "Hebditch 2017, official Perl package; WeMol uses per-chain mean scaled solubility",
+            "instability_index": "Guruprasad 1990 dipeptide weights via Biopython ProteinAnalysis; per-chain values are reported and overall risk uses the worst chain; the concatenated-Fv value is for reference",
+            "protein_sol": "Hebditch 2017, official Perl package; per-chain scaled solubility is reported and overall risk uses the worst (minimum) chain; mean and concatenated-Fv values are for reference",
         },
         "provenance": {
             "biopython_version": bio_version,
             "protein_sol_dir": DEFAULT_PS_DIR,
         },
-        "protein_sol_status": (
-            "ok" if ps_results is not None
-            else "skipped" if ps_error and "skipped" in ps_error
-            else "unavailable"
-        ),
+        "protein_sol_status": status,
         "warnings": warnings,
         "antibodies": antibodies,
     }
@@ -288,21 +419,22 @@ def render_text(report: dict) -> str:
     for warning in report["warnings"]:
         lines.append("  WARNING: %s" % warning)
     lines.append("")
-    lines.append("  %-14s %-6s %-9s %-9s %-8s %-10s" % ("Antibody", "Type", "II(H)", "II(L)", "II(Fv)", "II risk"))
+    lines.append("  %-14s %-6s %-9s %-9s %-9s %-10s" % ("Antibody", "Type", "II(H)", "II(L)", "II(Fv)", "II risk"))
     lines.append("  " + "-" * 66)
     for name, data in report["antibodies"].items():
         ii = data["instability_index"]
-        lines.append("  %-14s %-6s %-9s %-9s %-8s %-10s" % (
+        lines.append("  %-14s %-6s %-9s %-9s %-9s %-10s" % (
             name, data["type"],
             ii["chains"].get("H", "-"), ii["chains"].get("L", "-"),
             ii["fv"], ii["risk"]))
         ps = data.get("protein_sol")
         if ps:
-            lines.append("      Protein-Sol scaled: VH=%s VL=%s mean=%s (%s)" % (
+            lines.append("      Protein-Sol scaled: VH=%s VL=%s min=%s mean=%s (%s; worst chain)" % (
                 ps["chains"]["H"]["scaled_sol"] if ps["chains"].get("H") else "-",
                 ps["chains"]["L"]["scaled_sol"] if ps["chains"].get("L") else "-",
-                ps["mean_scaled_sol"], ps["risk"]))
+                ps["min_scaled_sol"], ps["mean_scaled_sol"], ps["risk"]))
     lines.append("")
+    lines.append("  II risk uses the worst chain; II(Fv) is shown for reference only.")
     lines.append("  Thresholds: II > %.0f = High; Protein-Sol scaled < %.2f = High" % (
         report["thresholds"]["instability_index_high_above"],
         report["thresholds"]["protein_sol_scaled_low_below"]))
@@ -321,20 +453,22 @@ def render_markdown(report: dict) -> str:
     for warning in report["warnings"]:
         lines.append("> WARNING: %s" % warning)
     lines.append("")
-    lines.append("| Antibody | Type | II H | II L | II Fv | II risk | Protein-Sol mean | PS risk |")
-    lines.append("|---|---|---:|---:|---:|---|---:|---|")
+    lines.append("| Antibody | Type | II H | II L | II Fv | II risk | PS min | PS mean | PS risk |")
+    lines.append("|---|---|---:|---:|---:|---|---:|---:|---|")
     for name, data in report["antibodies"].items():
         ii = data["instability_index"]
         ps = data.get("protein_sol")
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             name, data["type"],
             ii["chains"].get("H", "-"), ii["chains"].get("L", "-"),
             ii["fv"], ii["risk"],
-            ps["mean_scaled_sol"] if ps else "-", ps["risk"] if ps else "-"))
+            ps["min_scaled_sol"] if ps else "-",
+            ps["mean_scaled_sol"] if ps else "-",
+            ps["risk"] if ps else "-"))
     lines.append("")
-    lines.append("Thresholds: Instability Index > 40 = High; Protein-Sol scaled solubility < 0.58 = High.")
+    lines.append("Thresholds: Instability Index > 40 = High; Protein-Sol scaled solubility < 0.45 = High.")
     lines.append("")
-    lines.append("Instability Index uses the concatenated Fv; Protein-Sol uses the mean of per-chain values (WeMol convention).")
+    lines.append("Overall risk uses the worst chain. II(Fv), PS mean and the concatenated-Fv prediction are reference values.")
     return "\n".join(lines)
 
 
@@ -353,17 +487,27 @@ def write_outputs(report: dict, outdir: str, stem: str, args) -> None:
         path = os.path.join(outdir, "%s_developability.csv" % stem)
         with open(path, "w", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["antibody", "type", "II_H", "II_L", "II_Fv", "II_risk", "PS_scaled_VH", "PS_scaled_VL", "PS_mean", "PS_risk"])
+            writer.writerow([
+                "antibody", "type", "II_H", "II_L", "II_Fv",
+                "II_risk_H", "II_risk_L", "II_Fv_risk", "II_risk", "II_risk_basis",
+                "PS_scaled_VH", "PS_scaled_VL", "PS_min", "PS_mean",
+                "PS_risk_H", "PS_risk_L", "PS_risk", "PS_risk_basis", "PS_id",
+            ])
             for name, data in report["antibodies"].items():
                 ii = data["instability_index"]
                 ps = data.get("protein_sol") or {}
                 chains = ps.get("chains") or {}
+                ps_chain_risk = ps.get("chain_risk") or {}
                 writer.writerow([
                     name, data["type"],
-                    ii["chains"].get("H", ""), ii["chains"].get("L", ""), ii["fv"], ii["risk"],
+                    ii["chains"].get("H", ""), ii["chains"].get("L", ""), ii["fv"],
+                    ii["chain_risk"].get("H", ""), ii["chain_risk"].get("L", ""),
+                    ii["fv_risk"], ii["risk"], ii["risk_basis"],
                     chains["H"]["scaled_sol"] if chains.get("H") else "",
                     chains["L"]["scaled_sol"] if chains.get("L") else "",
-                    ps.get("mean_scaled_sol", ""), ps.get("risk", ""),
+                    ps.get("min_scaled_sol", ""), ps.get("mean_scaled_sol", ""),
+                    ps_chain_risk.get("H", ""), ps_chain_risk.get("L", ""),
+                    ps.get("risk", ""), ps.get("risk_basis", ""), ps.get("protein_sol_id", ""),
                 ])
 
 

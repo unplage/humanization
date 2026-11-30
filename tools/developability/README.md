@@ -1,11 +1,15 @@
 # Developability Property Predictors
 
-Two sequence-only developability properties used by WeMol reports:
+Two sequence-only developability properties:
 
-| Property | Method | WeMol convention | Threshold |
+| Property | Method | Risk aggregation | Threshold |
 |----------|--------|------------------|-----------|
-| Instability Index | Guruprasad 1990 dipeptide weights (Biopython `ProteinAnalysis`) | concatenated Fv (VH+VL) | > 40 = High |
-| Protein-Sol scaled solubility | Hebditch 2017, official Manchester Perl package | per-chain scaled solubility, reported as mean | < 0.58 = High |
+| Instability Index | Guruprasad 1990 dipeptide weights (Biopython `ProteinAnalysis`) | worst chain | > 40 = High |
+| Protein-Sol scaled solubility | Hebditch 2017, official Manchester Perl package | worst chain | < 0.45 = High |
+
+Per-chain values are reported directly. The concatenated-Fv Instability Index
+and the mean Protein-Sol value are reference quantities only; overall risk is
+driven by the worst chain so a single problematic chain is not averaged away.
 
 Both are screening estimates. Instability Index comes from bacterial half-life data; Protein-Sol was trained on *E. coli* cell-free expression solubility. Neither replaces solubility, aggregation, viscosity or Tm experiments.
 
@@ -49,21 +53,18 @@ python3 tools/developability/property_predictors.py \
     --fasta input.fasta --no-protein-sol --json
 ```
 
-FASTA records are grouped by antibody name; chain assignment uses header suffixes (`_VH`/`.H`, `_VL`/`.L`, `VH|name|...`) and, when the header is uninformative, the sequence prefix. A single heavy chain is treated as VHH.
+FASTA records are grouped by antibody name; chain assignment uses header suffixes (`_VH`/`.H`, `_HC`/`_LC`, `heavy chain`/`light chain`, `VH|name|...`) and, when the header is uninformative, the sequence prefix. A single heavy chain is treated as VHH. For two unlabelled records, the longer sequence is treated as VH. Protein-Sol query IDs are sanitized and mapped back to the original antibody name.
 
 ## Output
 
 - text report on stdout (and `<stem>_developability.txt` with `--text`/`--all-formats`)
 - `<stem>_developability.json`, `.md`, `.csv`
 
-Every report records thresholds, method notes, Biopython version, Protein-Sol status and warnings. When the external package is absent, Protein-Sol fields are `null` and a warning is emitted; use `--require-protein-sol` to make this fatal.
-
-## Comparison with WeMol
-
-The tool uses the same conventions as WeMol: Instability Index is computed on
-the concatenated Fv, and Protein-Sol is computed per chain with the mean of
-the VH/VL scaled solubility values. Report your own sequences and compare the
-resulting numbers with your WeMol report using those same quantities.
+Every report records thresholds, method notes, Biopython version, Protein-Sol
+status and warnings. `protein_sol_status` is `ok`, `partial` (some antibodies
+missing), `unavailable`, or `skipped`. When the external package is absent,
+Protein-Sol fields are `null` and a warning is emitted; use
+`--require-protein-sol` to make this fatal.
 
 ## Tests
 
