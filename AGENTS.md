@@ -1,5 +1,14 @@
 # AGENTS.md
 
+## 最高规则（宪法，凌驾于一切其他约定）
+
+**只能用公开数据名和数据。**
+
+- 任何进入版本控制的内容（代码、测试、文档、提交信息、报告模板）只能使用公开数据名和公开数据，例如公开抗体名、公开基准序列、通用占位名（`mAb_A`、`mAb_B`）。
+- **严禁**把本地输入文件名、本地样本 ID、本地数据、绝对路径、本地用户名或任何凭证写进仓库或提交历史。本地样本数据只允许留在 gitignored 的 `outputs/` 中。
+- 这条规则不可被"示例""临时测试""为了对齐某份报告"等理由绕过；不确定时用公开基准或通用名。
+- 本仓库因违反此规则已做过历史重写，任何再次违反都视为严重错误。
+
 Antibody humanization pipeline (CDR grafting + back-mutation/回复突变 scoring, Fab and VHH).
 Portable core is **pure Python stdlib** — do not add third-party deps for core paths.
 
