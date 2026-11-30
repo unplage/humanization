@@ -34,4 +34,10 @@ tools/igfold/antiberty_weights/
 # tools/immunogenicity/README.md - do not delete, it is the package body)
 tools/immunogenicity/HLAIIPred/
 
+# Protein-Sol external GPLv3 package (installed by setup_protein_sol.py)
+tools/developability/external/
+
+# DeepViscosity external model/weights (installed by setup_deepviscosity.py; 27 MB)
+tools/viscosity/external/
+
 

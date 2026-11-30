@@ -1,0 +1,16 @@
+name: deepviscosity
+channels:
+  - defaults
+dependencies:
+  - python=3.9.13
+  - pip
+  - pip:
+      - tensorflow-cpu==2.11.0
+      - keras==2.11.0
+      - scikit-learn==1.0.2
+      - numpy==1.26.4
+      - pandas
+      - joblib
+      - dill
+      - anarci
+      - biopython
