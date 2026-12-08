@@ -31,7 +31,7 @@ be computed from an isolated V-domain structure:
 | Mechanism | Status | Basis |
 |-----------|--------|-------|
 | Fv chain dissociation | `computed` | VH/VL buried area, hydrophobic fraction, exposed interface-core residues |
-| Endolysosomal protease cleavage | `estimated` | curated cathepsin / legumain / plasmin / furin motifs × SASA |
+| Endolysosomal protease cleavage | `estimated` | curated cathepsin / legumain / plasmin / furin motifs × SASA × **peptide-bond accessibility** |
 | Disulfide integrity / free Cys | `computed` | SG–SG pairing + unpaired cysteine exposure |
 | Exposed hydrophobic surface | `estimated` | hydrophobic residue SASA above cutoff |
 | Chemical PTM liabilities | `computed` | deamidation / isomerization / oxidation / acid-hydrolysis motifs × SASA |
@@ -55,10 +55,38 @@ substrate model. A hit is only reported when the P1 residue is solvent-exposed
 | Acid hydrolysis | Asp-Pro | acid-labile DP bond |
 | Asp-specific | Asp at P1 | reported separately as a structural liability |
 
-The endolysosomal cathepsin/legumain hits on **exposed CDR residues** are the
-strongest in-silico signal for a chain being preferentially clipped. Always
-confirm with a protease-susceptibility assay; this screen only ranks
-plausibility.
+A motif is only counted as **cleavable** when both hold:
+
+1. the P1 side chain is exposed (relSASA ≥ `--exposure-cutoff`), **and**
+2. the scissile peptide bond is solvent-accessible, estimated as
+   `SASA(C_i) + SASA(O_i) + SASA(N_{i+1}) ≥ --min-bond-sasa` (default 5 Å²).
+
+This matters because a residue can have an exposed side chain while its
+backbone (the bond a protease must reach) is buried. Such sites are still shown,
+under "Exposed side chain but scissile bond buried", but are not counted as
+cleavable. The cleavable CDR-localised sites are the strongest in-silico signal
+for a chain being preferentially clipped. Always confirm with a
+protease-susceptibility assay; this screen only ranks plausibility.
+
+### Reading `bond_sasa`
+
+`bond_sasa` is an **absolute** area (Å²), not a 0–1 ratio, so interpret it on
+its own scale and do not compare it directly with `relSASA`.
+
+| `bond_sasa` (Å²) | Interpretation |
+|---|---|
+| 0–1 | backbone essentially buried; the protease cannot reach the scissile bond |
+| 1–5 | mostly buried; below the default cutoff |
+| 5–10 | **marginal**: passes the default gate but can flip with conformation/dynamics |
+| 10–25 | clearly accessible; the most credible in-silico cleavage sites |
+| >25 | very exposed (often terminal or flexible-loop sites) |
+
+Caveats: the value comes from one static structure using a 1.4 Å water probe
+(SR960), not from a real protease active site (which is larger, so the default
+5 Å² is permissive); no dynamics are modelled; `n/a` means a C-terminal residue
+has no following `N`. Reports mark values in `[5, 10)` Å² as **marginal**.
+Treat 5–10 Å² as uncertain and confirm with MD or a protease-susceptibility
+assay.
 
 ## Requirements
 
@@ -116,6 +144,7 @@ python3 tools/chain_pk_loss/pk_analyzer.py \
 | `--pka-set` | `IPC_protein` | pKa model passed to `pi_core` |
 | `--exposure-cutoff` | 0.25 | relSASA at/above which a residue is exposed |
 | `--borderline-cutoff` | 0.15 | lower bound of the borderline window (`borderline_cutoff ≤ relSASA < exposure_cutoff`); such sites are shown for manual review but never counted as exposed |
+| `--min-bond-sasa` | 5.0 | minimum `SASA(C_i)+SASA(O_i)+SASA(N_next)` (Å²) for the scissile bond to count as accessible |
 | `--min-interface-delta` | 1.0 | SASA lost (Ų) to call a residue interfacial |
 | `--output`, `-o` | `outputs/chain_pk_loss` | output directory |
 | `--json` / `--markdown` / `--csv` / `--word` | text only | saved formats |
@@ -143,9 +172,10 @@ python3 tools/chain_pk_loss/pk_analyzer.py \
 - **`<stem>_pk_loss.docx`** — readable Word report (colour-coded mechanism
   computability, cross-chain comparison, per-chain metric/protease/PTM tables).
 - **`<stem>_pk_loss.txt`** — plain-text report (same content as stdout).
-- **`<stem>_pk_sites.csv`** — per-site table. Protease rows now include **all**
-  motif hits with an `exposed` column (`True`/`False`), so buried and borderline
-  sites are not dropped (PTM/interface/free-Cys rows as before).
+- **`<stem>_pk_sites.csv`** — per-site table. Protease rows include **all**
+  motif hits with `exposed`, `bond_sasa`, `bond_accessible` and `cleavable`
+  columns (`True`/`False`), so buried and borderline sites are not dropped
+  (PTM/interface/free-Cys rows as before).
 - **`<stem>_pk_summary.csv`** — one row per chain with the headline metrics.
 
 All outputs should be written under `outputs/` (gitignored). Do not commit
@@ -162,7 +192,9 @@ structures or results.
    `interface_core_exposed_hydrophobic` list — exposed former-interface hydrophobics
    (e.g. FR2 45/47) indicate a sticky VL-facing face.
 4. Protease hits inside CDRs are the most consequential; hits in FRs are more
-   often structurally tolerated.
+   often structurally tolerated. Prefer **cleavable** sites (exposed side chain
+   *and* accessible scissile bond) over merely exposed ones, and treat
+   `[marginal]` values (5–10 Å²) as weaker evidence.
 5. If a site you expected is missing from the exposed list, check the
    **Borderline candidates** block (default `0.15 ≤ relSASA < 0.25`) and the
    `exposed=False` rows in `_pk_sites.csv`; lower `--exposure-cutoff` only when

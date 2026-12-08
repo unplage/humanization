@@ -106,15 +106,39 @@ def render_text(result: Dict[str, Any], params: pk_core.PKParams,
         lines.append(f"    Exposed hydrophobic : {hydro['n_residues']} res, "
                      f"{hydro['total_area']:.1f} A^2")
         prot = d["protease"]
-        lines.append(f"    Protease candidates : {prot['n_exposed']} exposed "
-                     f"({prot['n_exposed_cdr']} in CDRs) of {prot['n_sites']} motif hits")
-        for s in prot["exposed_sites"][:max_sites]:
-            motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
-            lines.append(f"        {s['pos']:<7} {s['aa']} {s['region']:<5} "
-                         f"relSASA={s['rel_sasa']:.2f}  {motifs}")
-        if len(prot["exposed_sites"]) > max_sites:
-            lines.append(f"        ... {len(prot['exposed_sites']) - max_sites} more "
-                         f"(see JSON/CSV)")
+        lines.append(
+            f"    Protease candidates : {prot['n_exposed']} exposed "
+            f"({prot['n_exposed_cdr']} in CDRs), {prot['n_cleavable']} cleavable "
+            f"({prot['n_cleavable_cdr']} in CDRs) of {prot['n_sites']} motif hits")
+        cleavable = prot.get("cleavable_sites", [])
+        bond_buried = [s for s in prot["exposed_sites"]
+                       if not s.get("bond_accessible", False)]
+        if cleavable:
+            lo_b = params.min_bond_sasa
+            lines.append("    Cleavable (exposed side chain + accessible scissile bond):")
+            lines.append(f"      bond SASA criterion: >= {lo_b:.1f} A^2; "
+                         f"{lo_b:.1f}-{2 * lo_b:.1f} A^2 is marginal "
+                         f"(single static structure; confirm experimentally)")
+            for s in cleavable[:max_sites]:
+                motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                tag = " [marginal]" if s["bond_sasa"] < 2 * params.min_bond_sasa else ""
+                lines.append(f"        {s['pos']:<7} {s['aa']} {s['region']:<5} "
+                             f"relSASA={s['rel_sasa']:.2f} bond={s['bond_sasa']:.1f} A^2{tag}  {motifs}")
+            if len(cleavable) > max_sites:
+                lines.append(f"        ... {len(cleavable) - max_sites} more "
+                             f"(see JSON/CSV)")
+        if bond_buried:
+            lines.append("    Exposed side chain but scissile bond buried "
+                         "(NOT a credible cleavage site):")
+            for s in bond_buried[:max_sites]:
+                motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                btxt = (f"bond={s['bond_sasa']:.1f} A^2"
+                        if s.get("bond_sasa") is not None else "bond=n/a")
+                lines.append(f"        {s['pos']:<7} {s['aa']} {s['region']:<5} "
+                             f"relSASA={s['rel_sasa']:.2f} {btxt}  {motifs}")
+            if len(bond_buried) > max_sites:
+                lines.append(f"        ... {len(bond_buried) - max_sites} more "
+                             f"(see JSON/CSV)")
         borderline = prot.get("borderline_sites", [])
         if borderline:
             lo = result.get("params", {}).get("borderline_cutoff", 0.15)
@@ -123,8 +147,11 @@ def render_text(result: Dict[str, Any], params: pk_core.PKParams,
                          f"below exposure cutoff, review manually):")
             for s in borderline[:max_sites]:
                 motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                btxt = (f"bond={s['bond_sasa']:.1f} A^2"
+                        if s.get("bond_sasa") is not None else "bond=n/a")
+                tag = "cleavable-bond" if s.get("bond_accessible") else "bond buried"
                 lines.append(f"        {s['pos']:<7} {s['aa']} {s['region']:<5} "
-                             f"relSASA={s['rel_sasa']:.3f} {motifs}")
+                             f"relSASA={s['rel_sasa']:.3f} {btxt} [{tag}] {motifs}")
             if len(borderline) > max_sites:
                 lines.append(f"        ... {len(borderline) - max_sites} more "
                              f"(see JSON/CSV)")
@@ -212,7 +239,9 @@ def render_markdown(result: Dict[str, Any], params: pk_core.PKParams) -> str:
         lines.append(f"- Exposed hydrophobic: {d['exposed_hydrophobic']['n_residues']} res, "
                      f"{d['exposed_hydrophobic']['total_area']:.1f} Å²")
         lines.append(f"- Protease candidates: {d['protease']['n_exposed']} exposed "
-                     f"({d['protease']['n_exposed_cdr']} in CDRs)")
+                     f"({d['protease']['n_exposed_cdr']} in CDRs), "
+                     f"{d['protease']['n_cleavable']} cleavable "
+                     f"({d['protease']['n_cleavable_cdr']} in CDRs)")
         lines.append(f"- Disulfides: {len(d['disulfide']['disulfides'])} paired; "
                      f"free Cys: {d['disulfide']['n_free_cys']}")
         lines.append(f"- Exposed PTM: {sum(1 for s in d['ptm_sites'] if s['exposed'])}/"
@@ -221,10 +250,29 @@ def render_markdown(result: Dict[str, Any], params: pk_core.PKParams) -> str:
         if pi:
             lines.append(f"- pI={pi.get('pI_selected', float('nan')):.2f}, "
                          f"q(7.4)={pi.get('net_charge_ph74', float('nan')):+.2f}")
-        for s in d["protease"]["exposed_sites"][:10]:
-            motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
-            lines.append(f"  - `{s['pos']}` {s['aa']} {s['region']} "
-                         f"relSASA={s['rel_sasa']:.2f}: {motifs}")
+        cleavable = d["protease"].get("cleavable_sites", [])
+        if cleavable:
+            lo_b = params.min_bond_sasa
+            lines.append("- Cleavable (exposed side chain + accessible scissile bond):")
+            lines.append(f"  _Bond SASA criterion: ≥ {lo_b:.1f} Å²; "
+                         f"{lo_b:.1f}–{2 * lo_b:.1f} Å² is marginal "
+                         f"(single static structure; confirm experimentally)._")
+            for s in cleavable[:10]:
+                motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                tag = " **[marginal]**" if s["bond_sasa"] < 2 * params.min_bond_sasa else ""
+                lines.append(f"  - `{s['pos']}` {s['aa']} {s['region']} "
+                             f"relSASA={s['rel_sasa']:.2f}, bond={s['bond_sasa']:.1f} Å²{tag}: {motifs}")
+        bond_buried = [s for s in d["protease"]["exposed_sites"]
+                       if not s.get("bond_accessible", False)]
+        if bond_buried:
+            lines.append("- Exposed side chain but scissile bond buried "
+                         "(not a credible cleavage site):")
+            for s in bond_buried[:10]:
+                motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                btxt = (f"bond={s['bond_sasa']:.1f} Å²"
+                        if s.get("bond_sasa") is not None else "bond=n/a")
+                lines.append(f"  - `{s['pos']}` {s['aa']} {s['region']} "
+                             f"relSASA={s['rel_sasa']:.2f}, {btxt}: {motifs}")
         borderline = d["protease"].get("borderline_sites", [])
         if borderline:
             lines.append(f"- Borderline candidates "
@@ -232,8 +280,11 @@ def render_markdown(result: Dict[str, Any], params: pk_core.PKParams) -> str:
                          f"{params.exposure_cutoff:.2f}; below cutoff, review manually):")
             for s in borderline[:10]:
                 motifs = " + ".join(mo["motif"].split(" (")[0] for mo in s["motifs"])
+                btxt = (f"bond={s['bond_sasa']:.1f} Å²"
+                        if s.get("bond_sasa") is not None else "bond=n/a")
+                tag = "cleavable-bond" if s.get("bond_accessible") else "bond buried"
                 lines.append(f"  - `{s['pos']}` {s['aa']} {s['region']} "
-                             f"relSASA={s['rel_sasa']:.3f}: {motifs}")
+                             f"relSASA={s['rel_sasa']:.3f}, {btxt} [{tag}]: {motifs}")
     lines.append("")
     lines.append("## Chain-specific comparison")
     lines.append("")
@@ -277,29 +328,38 @@ def write_summary_csv(result: Dict[str, Any], path: str) -> None:
 def write_sites_csv(result: Dict[str, Any], path: str) -> None:
     import csv
     fields = ["chain", "type", "pos", "aa", "region", "rel_sasa",
-              "exposed", "detail"]
+              "bond_sasa", "bond_accessible", "exposed", "cleavable", "detail"]
     rows: List[Dict[str, Any]] = []
     for cid, d in result["chains"].items():
         for s in d["protease"]["sites"]:
             rows.append({"chain": cid, "type": "protease", "pos": s["pos"],
                          "aa": s["aa"], "region": s["region"],
-                         "rel_sasa": s["rel_sasa"], "exposed": s["exposed"],
+                         "rel_sasa": s["rel_sasa"],
+                         "bond_sasa": "" if s.get("bond_sasa") is None else s["bond_sasa"],
+                         "bond_accessible": s.get("bond_accessible", False),
+                         "exposed": s["exposed"],
+                         "cleavable": s.get("cleavable", False),
                          "detail": " + ".join(mo["protease"] for mo in s["motifs"])})
         for s in d["ptm_sites"]:
             rows.append({"chain": cid, "type": "ptm", "pos": s["pos"],
                          "aa": s["aa"], "region": s["region"],
-                         "rel_sasa": s["rel_sasa"], "exposed": s["exposed"],
+                         "rel_sasa": s["rel_sasa"],
+                         "bond_sasa": "", "bond_accessible": "",
+                         "exposed": s["exposed"], "cleavable": "",
                          "detail": s["motif"]})
         for s in d["interface"]["residues"]:
             rows.append({"chain": cid, "type": "interface", "pos": s["pos"],
                          "aa": s["aa"], "region": s["region"],
-                         "rel_sasa": "", "exposed": True,
+                         "rel_sasa": "", "bond_sasa": "",
+                         "bond_accessible": "", "exposed": True,
+                         "cleavable": "",
                          "detail": f"buried={s['buried_area']}A2 "
                                    f"hydrophobic={s['hydrophobic']}"})
         for s in d["disulfide"]["free_cys"]:
             rows.append({"chain": cid, "type": "free_cys", "pos": s["pos"],
                          "aa": "C", "region": s["region"], "rel_sasa": "",
-                         "exposed": True,
+                         "bond_sasa": "", "bond_accessible": "",
+                         "exposed": True, "cleavable": "",
                          "detail": f"conserved={s['conserved']}"})
     with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
@@ -390,6 +450,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--borderline-cutoff", type=float, default=0.15,
                         help="relSASA at/above which a non-exposed site is "
                              "reported as a borderline candidate")
+    parser.add_argument("--min-bond-sasa", type=float, default=5.0,
+                        help="min SASA(C_i)+SASA(O_i)+SASA(N_next) (A^2) for the "
+                             "scissile bond to count as accessible")
     parser.add_argument("--min-interface-delta", type=float, default=1.0,
                         help="Min SASA lost (A^2) to call a residue interfacial")
     parser.add_argument("--output", "-o", default="outputs/chain_pk_loss",
@@ -412,6 +475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ph=args.ph, formulation_ph=args.formulation_ph, pka_set=args.pka_set,
         exposure_cutoff=args.exposure_cutoff,
         borderline_cutoff=args.borderline_cutoff,
+        min_bond_sasa=args.min_bond_sasa,
         min_interface_delta=args.min_interface_delta)
     want_json = args.json or args.all_formats
     want_md = args.markdown or args.all_formats

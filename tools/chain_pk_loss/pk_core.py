@@ -16,7 +16,8 @@ of it is actually computable:
 The mechanisms covered are:
 
   1. endolysosomal / protease cleavage (cathepsin L/S/B/D/E, legumain,
-     plasmin, furin, acid-labile Asp-Pro) - motif + solvent exposure.
+     plasmin, furin, acid-labile Asp-Pro) - motif + side-chain exposure +
+     scissile peptide-bond accessibility.
   2. non-covalent Fv dissociation (VH/VL interface burial and hydrophobicity,
      plus camelid-VHH hallmark detection for single-domain chains).
   3. disulfide integrity / free (unpaired) cysteine.
@@ -141,6 +142,9 @@ class PKParams:
     # Minimum SASA lost on complex formation for a residue to count as
     # an interface residue.
     min_interface_delta: float = 1.0
+    # A protease candidate is "cleavable" only if its scissile peptide bond is
+    # solvent-accessible: SASA(C_i)+SASA(O_i)+SASA(N_{i+1}) >= this value (A^2).
+    min_bond_sasa: float = 5.0
     # Maximum number of sites listed per chain in the text report.
     max_sites_text: int = 15
 
@@ -180,9 +184,12 @@ def _filtered_lines(pdb_path: str, keep_chain: Optional[str] = None) -> Iterable
             yield line
 
 
-def sasa_per_residue(pdb_path: str, keep_chain: Optional[str] = None
-                     ) -> Dict[Tuple[str, int, str], float]:
-    """Absolute per-residue SASA (A^2) via FreeSASA, keyed by (chain, resseq, icode)."""
+def _freesasa_calculate(pdb_path: str, keep_chain: Optional[str] = None):
+    """Run FreeSASA (Shrake-Rupley, 960 points, 1.4 A probe) on a filtered PDB.
+
+    Matches the defaults used by tools/ptm_exposure so exposure numbers are
+    consistent across tools. Returns (structure, result).
+    """
     if freesasa is None:
         raise RuntimeError(
             "FreeSASA is required for this tool (pip install freesasa). "
@@ -193,23 +200,53 @@ def sasa_per_residue(pdb_path: str, keep_chain: Optional[str] = None
         with open(tmp_path, "w") as out:
             for line in _filtered_lines(pdb_path, keep_chain):
                 out.write(line)
-        structure = freesasa.Structure(tmp_path)
-        result = freesasa.calc(structure)
-        per_res: Dict[Tuple[str, int, str], float] = {}
-        for i in range(structure.nAtoms()):
-            chain = structure.chainLabel(i) or " "
-            label = str(structure.residueNumber(i)).strip()
-            if not label:
-                continue
-            res_seq, i_code = ptm_core._parse_residue_label(label)
-            key = (chain, res_seq, i_code)
-            per_res[key] = per_res.get(key, 0.0) + result.atomArea(i)
-        return per_res
+        structure = freesasa.Structure(
+            tmp_path, options={"hetatm": False, "hydrogen": False,
+                               "join-models": False})
+        params = freesasa.Parameters({
+            "algorithm": freesasa.ShrakeRupley,
+            "n-points": 960,
+            "probe-radius": 1.4,
+        })
+        return structure, freesasa.calc(structure, params)
     finally:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
+
+
+def sasa_per_atom(pdb_path: str, keep_chain: Optional[str] = None
+                  ) -> Dict[Tuple[str, int, str, str], float]:
+    """Absolute per-atom SASA (A^2), keyed by (chain, resseq, icode, atom_name)."""
+    structure, result = _freesasa_calculate(pdb_path, keep_chain)
+    per_atom: Dict[Tuple[str, int, str, str], float] = {}
+    for i in range(structure.nAtoms()):
+        chain = structure.chainLabel(i) or " "
+        label = str(structure.residueNumber(i)).strip()
+        if not label:
+            continue
+        res_seq, i_code = ptm_core._parse_residue_label(label)
+        atom = structure.atomName(i).strip()
+        key = (chain, res_seq, i_code, atom)
+        per_atom[key] = per_atom.get(key, 0.0) + result.atomArea(i)
+    return per_atom
+
+
+def residues_from_atoms(atom_areas: Dict[Tuple[str, int, str, str], float]
+                        ) -> Dict[Tuple[str, int, str], float]:
+    """Collapse a per-atom SASA map into a per-residue SASA map."""
+    per_res: Dict[Tuple[str, int, str], float] = {}
+    for (chain, res_seq, i_code, _atom), area in atom_areas.items():
+        key = (chain, res_seq, i_code)
+        per_res[key] = per_res.get(key, 0.0) + area
+    return per_res
+
+
+def sasa_per_residue(pdb_path: str, keep_chain: Optional[str] = None
+                     ) -> Dict[Tuple[str, int, str], float]:
+    """Absolute per-residue SASA (A^2), keyed by (chain, resseq, icode)."""
+    return residues_from_atoms(sasa_per_atom(pdb_path, keep_chain))
 
 
 def _res_key(ref: "ptm_core.ResidueRef") -> Tuple[str, int, str]:
@@ -247,8 +284,17 @@ def _kabat_number(model: "ptm_core.ChainModel", si: int) -> Optional[int]:
 def _protease_candidates(model: "ptm_core.ChainModel",
                          rel_map: Dict[Tuple[str, int, str], float],
                          cutoff: float,
-                         borderline_cutoff: float = 0.15) -> Dict[str, Any]:
-    """Candidate protease cleavage P1 residues with solvent exposure."""
+                         borderline_cutoff: float = 0.15,
+                         atom_map: Optional[Dict[Tuple[str, int, str, str], float]] = None,
+                         min_bond_sasa: float = 5.0) -> Dict[str, Any]:
+    """Candidate protease cleavage P1 residues with solvent exposure.
+
+    A residue is only ``cleavable`` when the side-chain motif is exposed AND the
+    scissile peptide bond is solvent-accessible. Bond accessibility is estimated
+    from the three bond atoms: SASA(C_i) + SASA(O_i) + SASA(N_{i+1}) >=
+    ``min_bond_sasa``. Without an ``atom_map`` bond accessibility is unknown and
+    nothing is marked cleavable.
+    """
     seq = model.sequence
     per_pos: Dict[int, List[Dict[str, str]]] = {}
 
@@ -277,6 +323,21 @@ def _protease_candidates(model: "ptm_core.ChainModel",
         key = _res_key(ref)
         rel = rel_map.get(key, 0.0)
         si = model.residues.index(ref) + 1
+
+        bond_sasa: Optional[float] = None
+        if atom_map is not None:
+            nxt = present.get(p + 1)
+            if nxt is not None:
+                nkey = _res_key(nxt)
+                c_area = atom_map.get((ref.key.chain, ref.key.res_seq,
+                                       ref.key.i_code, "C"), 0.0)
+                o_area = atom_map.get((ref.key.chain, ref.key.res_seq,
+                                       ref.key.i_code, "O"), 0.0)
+                n_area = atom_map.get((nxt.key.chain, nxt.key.res_seq,
+                                       nxt.key.i_code, "N"), 0.0)
+                bond_sasa = round(c_area + o_area + n_area, 2)
+        bond_accessible = bond_sasa is not None and bond_sasa >= min_bond_sasa
+        exposed = rel >= cutoff
         sites.append({
             "seq_pos": p + 1,
             "pos": _label(model, si),
@@ -284,12 +345,16 @@ def _protease_candidates(model: "ptm_core.ChainModel",
             "aa": ref.aa,
             "region": _region(model, si),
             "rel_sasa": round(rel, 3),
-            "exposed": rel >= cutoff,
+            "exposed": exposed,
+            "bond_sasa": bond_sasa,
+            "bond_accessible": bool(bond_accessible),
+            "cleavable": bool(exposed and bond_accessible),
             "motifs": [{"motif": mo["motif"], "protease": mo["protease"],
                         "evidence": mo["evidence"]} for mo in motifs],
         })
 
     exposed = [s for s in sites if s["exposed"]]
+    cleavable = [s for s in sites if s["cleavable"]]
     borderline = sorted(
         (s for s in sites
          if not s["exposed"] and s["rel_sasa"] >= borderline_cutoff),
@@ -297,11 +362,14 @@ def _protease_candidates(model: "ptm_core.ChainModel",
     return {
         "sites": sites,
         "exposed_sites": exposed,
+        "cleavable_sites": cleavable,
         "borderline_sites": borderline,
         "n_sites": len(sites),
         "n_exposed": len(exposed),
+        "n_cleavable": len(cleavable),
         "n_borderline": len(borderline),
         "n_exposed_cdr": sum(1 for s in exposed if s["region"].startswith("CDR")),
+        "n_cleavable_cdr": sum(1 for s in cleavable if s["region"].startswith("CDR")),
     }
 
 
@@ -539,9 +607,11 @@ def analyze_structure(pdb_path: str, params: Optional[PKParams] = None,
     if not chain_models:
         raise ValueError("No polymer chains found in the structure")
 
-    abs_complex = sasa_per_residue(pdb_path)
-    abs_isolated = {c: sasa_per_residue(pdb_path, keep_chain=c)
-                    for c in chain_models}
+    atom_complex = sasa_per_atom(pdb_path)
+    atom_isolated = {c: sasa_per_atom(pdb_path, keep_chain=c)
+                     for c in chain_models}
+    abs_complex = residues_from_atoms(atom_complex)
+    abs_isolated = {c: residues_from_atoms(a) for c, a in atom_isolated.items()}
     partners = ptm_core._find_disulfide_partners(chain_models)
 
     mode = _detect_mode(chain_models, vh_chain, vl_chain)
@@ -556,6 +626,7 @@ def analyze_structure(pdb_path: str, params: Optional[PKParams] = None,
         rel_map = {_res_key(r): _rel_sasa(r, rel_source.get(_res_key(r), 0.0))
                    for r in model.residues}
 
+        atom_for_bond = atom_complex if multi_chain else atom_isolated.get(chain_id, {})
         iface = _interface(model, abs_complex, iso, params.min_interface_delta)
         chains[chain_id] = {
             "chain_id": chain_id,
@@ -570,7 +641,8 @@ def analyze_structure(pdb_path: str, params: Optional[PKParams] = None,
                 model, rel_map, params.exposure_cutoff),
             "protease": _protease_candidates(
                 model, rel_map, params.exposure_cutoff,
-                params.borderline_cutoff),
+                params.borderline_cutoff, atom_map=atom_for_bond,
+                min_bond_sasa=params.min_bond_sasa),
             "exposed_hydrophobic": _exposed_hydrophobic(
                 model, rel_map, rel_source, params.exposure_cutoff),
             "disulfide": _disulfides(model, partners),
@@ -593,6 +665,8 @@ def analyze_structure(pdb_path: str, params: Optional[PKParams] = None,
             c: chains[c]["exposed_hydrophobic"]["n_residues"] for c in chains}),
         "protease_exposed_candidates": _compare({
             c: chains[c]["protease"]["n_exposed"] for c in chains}),
+        "protease_cleavable_candidates": _compare({
+            c: chains[c]["protease"]["n_cleavable"] for c in chains}),
         "free_cys": _compare({
             c: chains[c]["disulfide"]["n_free_cys"] for c in chains}),
     }
@@ -601,7 +675,7 @@ def analyze_structure(pdb_path: str, params: Optional[PKParams] = None,
 
     return {
         "tool": "chain_pk_loss",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "analysis_type": "structure",
         "pdb_file": os.path.basename(pdb_path),
         "n_models": n_models,
@@ -675,14 +749,19 @@ def _mechanism_checklist(mode: Dict[str, Any],
     # --- protease cleavage ------------------------------------------------
     per_prot = {c: {"exposed_candidates": chains[c]["protease"]["n_exposed"],
                     "exposed_in_CDR": chains[c]["protease"]["n_exposed_cdr"],
+                    "cleavable_candidates": chains[c]["protease"]["n_cleavable"],
+                    "cleavable_in_CDR": chains[c]["protease"]["n_cleavable_cdr"],
                     "total_motif_hits": chains[c]["protease"]["n_sites"]}
                 for c in chains}
     prot = {"computability": "estimated", "per_chain": per_prot,
-            "verdict": "Exposed cathepsin/legumain/plasmin/furin candidate sites "
-                       "are listed per chain. A chain with more exposed CDR-localised "
-                       "sites is the more plausible preferential substrate.",
-            "caveat": "Motif + SASA only. Cathepsins are context/compartment "
-                      "dependent; 'candidate' is not 'preferentially cleaved'."}
+            "verdict": "A motif is counted as cleavable only when the P1 side "
+                       "chain is exposed AND the scissile peptide bond is solvent-"
+                       "accessible (SASA(C_i)+SASA(O_i)+SASA(N_{i+1})). A chain "
+                       "with more cleavable CDR-localised sites is the more "
+                       "plausible preferential substrate.",
+            "caveat": "Motif + SASA + bond accessibility only. Cathepsins are "
+                      "context/compartment dependent; 'candidate' is not "
+                      "'preferentially cleaved'."}
 
     # --- disulfide --------------------------------------------------------
     per_ss = {c: {"free_cys": chains[c]["disulfide"]["n_free_cys"],

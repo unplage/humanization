@@ -102,6 +102,30 @@ def test_borderline_window():
           "a clearly buried site is neither exposed nor borderline")
 
 
+def test_bond_accessibility():
+    print("[peptide-bond accessibility]")
+    seq = "NAFLK"  # N1, A2, F3, L4, K5
+    model = _fake_model(seq)
+    keys = [pk_core._res_key(r) for r in model.residues]
+    rel = {k: 1.0 for k in keys}
+    atom_map = {
+        ("X", 1, "", "C"): 2.0, ("X", 1, "", "O"): 3.0,
+        ("X", 2, "", "N"): 1.0,  # N1 scissile bond: 2+3+1 = 6.0
+    }
+    out = pk_core._protease_candidates(
+        model, rel, 0.25, 0.15, atom_map=atom_map, min_bond_sasa=5.0)
+    check(out["n_cleavable"] == 1, "only the bond-accessible exposed site is cleavable")
+    check(out["cleavable_sites"][0]["seq_pos"] == 1, "N1 is the cleavable site")
+    check(abs(out["cleavable_sites"][0]["bond_sasa"] - 6.0) < 1e-9,
+          "bond SASA = SASA(C)+SASA(O)+SASA(N_next)")
+    check(all(not s["cleavable"] for s in out["exposed_sites"]
+              if s["seq_pos"] != 1),
+          "exposed sites with buried bonds are not cleavable")
+    out2 = pk_core._protease_candidates(
+        model, rel, 0.25, 0.15, atom_map=atom_map, min_bond_sasa=10.0)
+    check(out2["n_cleavable"] == 0, "raising the bond threshold demotes the site")
+
+
 def test_interface_math():
     print("[interface math]")
     model = _fake_model("AVLIMF")  # all hydrophobic here
@@ -191,6 +215,14 @@ def test_integration_4d5():
         check(all((not s["exposed"]) and lo <= s["rel_sasa"] < hi
                   for s in prot["borderline_sites"]),
               f"chain {c} borderline sites stay in [{lo}, {hi})")
+        check(all("bond_sasa" in s and "bond_accessible" in s
+                  for s in prot["exposed_sites"]),
+              f"chain {c} exposed sites carry peptide-bond metrics")
+        check(prot["n_cleavable"] <= prot["n_exposed"],
+              f"chain {c} cleavable count <= exposed count")
+        check(all(s["cleavable"] == (s["exposed"] and s["bond_accessible"])
+                  for s in prot["sites"]),
+              f"chain {c} cleavable = exposed AND bond-accessible")
     # CSV now contains buried protease hits (exposed=False)
     with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as tmp:
         csv_path = tmp.name
@@ -204,6 +236,8 @@ def test_integration_4d5():
                        for c in result["chains"])
         check(len(prot_rows) == expected,
               "CSV exports every protease motif hit (exposed and buried)")
+        check("bond_sasa" in prot_rows[0] and "cleavable" in prot_rows[0],
+              "CSV carries bond SASA and cleavable columns")
         check(any(r["exposed"] == "False" for r in prot_rows),
               "CSV keeps buried protease hits")
     finally:
@@ -269,6 +303,7 @@ def main():
     print("=" * 60)
     test_protease_motifs()
     test_borderline_window()
+    test_bond_accessibility()
     test_interface_math()
     test_disulfide()
     test_detect_mode()

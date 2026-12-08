@@ -16,6 +16,7 @@ _METRIC_LABELS = {
     "interface_hydrophobic_buried_area": "Interface hydrophobic buried area (A^2)",
     "exposed_hydrophobic_count": "Exposed hydrophobic residues",
     "protease_exposed_candidates": "Exposed protease candidate sites",
+    "protease_cleavable_candidates": "Cleavable protease candidates",
     "free_cys": "Free cysteines",
 }
 
@@ -29,12 +30,13 @@ _COMPUTABILITY_COLORS = {
 _MAX_TABLE_ROWS = 25
 
 
-def _set_cell(cell, text: str, *, bold: bool = False, size: int = 9,
-              color: Optional[tuple] = None) -> None:
+def _set_cell(cell, text: str, *, bold: bool = False, italic: bool = False,
+              size: int = 9, color: Optional[tuple] = None) -> None:
     cell.text = ""
     p = cell.paragraphs[0]
     run = p.add_run(text)
     run.font.bold = bold
+    run.font.italic = italic
     run.font.size = _Pt(size)
     if color is not None:
         run.font.color.rgb = _RGBColor(*color)
@@ -176,7 +178,10 @@ def save_word_report(result: Dict[str, Any], output_path: str,
              f"{hyd.get('n_residues', 0)} residues, {hyd.get('total_area', 0.0):.1f} A^2"),
             ("Protease candidates",
              f"{prot.get('n_exposed', 0)} exposed "
-             f"({prot.get('n_exposed_cdr', 0)} in CDRs) of {prot.get('n_sites', 0)} motif hits"),
+             f"({prot.get('n_exposed_cdr', 0)} in CDRs), "
+             f"{prot.get('n_cleavable', 0)} cleavable "
+             f"({prot.get('n_cleavable_cdr', 0)} in CDRs) of "
+             f"{prot.get('n_sites', 0)} motif hits"),
             ("Disulfides",
              f"{len(ss.get('disulfides', []))} paired; "
              f"{ss.get('n_free_cys', 0)} free Cys"),
@@ -203,14 +208,16 @@ def save_word_report(result: Dict[str, Any], output_path: str,
         elif d.get("chain_type") == "H" or len(chain_ids) == 1:
             doc.add_paragraph("No exposed former-interface hydrophobic residues detected.")
 
-        # protease candidate table
-        sites = prot.get("exposed_sites", [])
-        if sites:
-            doc.add_heading("Exposed protease candidate sites", level=2)
-            table = doc.add_table(rows=1, cols=5)
+        # protease candidate tables
+        def _site_table(sites_list, heading, note=None, marginal_below=None):
+            doc.add_heading(heading, level=2)
+            if note:
+                doc.add_paragraph(note)
+            table = doc.add_table(rows=1, cols=6)
             table.style = "Light Grid Accent 1"
-            _header_row(table, ["Position", "AA", "Region", "relSASA", "Protease family"])
-            for site in sites[:_MAX_TABLE_ROWS]:
+            _header_row(table, ["Position", "AA", "Region", "relSASA",
+                                "Bond SASA", "Protease family"])
+            for site in sites_list[:_MAX_TABLE_ROWS]:
                 row = table.add_row()
                 _set_cell(row.cells[0], site.get("pos", ""))
                 _set_cell(row.cells[1], site.get("aa", ""))
@@ -219,50 +226,58 @@ def save_word_report(result: Dict[str, Any], output_path: str,
                           bold=region.startswith("CDR"),
                           color=(0xB0, 0x00, 0x00) if region.startswith("CDR") else None)
                 _set_cell(row.cells[3], f"{site.get('rel_sasa', 0.0):.3f}")
+                bond = site.get("bond_sasa")
+                if bond is None:
+                    _set_cell(row.cells[4], "n/a")
+                else:
+                    ok = site.get("bond_accessible", False)
+                    if marginal_below is not None and ok and bond < marginal_below:
+                        _set_cell(row.cells[4],
+                                  f"{bond:.1f} (marginal)", italic=True,
+                                  color=(0xC0, 0x60, 0x00))
+                    else:
+                        _set_cell(row.cells[4], f"{bond:.1f}", bold=ok,
+                                  color=(0x00, 0x80, 0x00) if ok
+                                  else (0x60, 0x60, 0x60))
                 families = ", ".join(sorted({m.get("protease", "")
                                              for m in site.get("motifs", [])}))
-                _set_cell(row.cells[4], families)
+                _set_cell(row.cells[5], families)
                 for cell in row.cells:
                     for p in cell.paragraphs:
                         for run in p.runs:
                             run.font.size = _Pt(9)
-            if len(sites) > _MAX_TABLE_ROWS:
+            if len(sites_list) > _MAX_TABLE_ROWS:
                 doc.add_paragraph(
-                    f"... {len(sites) - _MAX_TABLE_ROWS} more exposed sites "
+                    f"... {len(sites_list) - _MAX_TABLE_ROWS} more sites "
                     f"in the CSV/JSON report.")
 
-        # borderline protease candidates (below cutoff, near-cutoff)
+        min_bond = result.get("params", {}).get("min_bond_sasa", 5.0)
+        cleavable = prot.get("cleavable_sites", [])
+        if cleavable:
+            _site_table(
+                cleavable, "Cleavable protease candidates",
+                "Exposed side chain AND a solvent-accessible scissile bond "
+                f"(SASA(C_i)+SASA(O_i)+SASA(N_next) >= {min_bond:.1f} A^2). "
+                f"Values in {min_bond:.1f}-{2 * min_bond:.1f} A^2 are marginal "
+                f"(single static structure; confirm experimentally).",
+                marginal_below=2 * min_bond)
+        bond_buried = [s for s in prot.get("exposed_sites", [])
+                       if not s.get("bond_accessible", False)]
+        if bond_buried:
+            _site_table(
+                bond_buried, "Exposed side chain, scissile bond buried",
+                "Side chain is solvent-exposed but the peptide bond is not; "
+                "these are NOT credible cleavage sites.")
+
         borderline = prot.get("borderline_sites", [])
         if borderline:
             lo = result.get("params", {}).get("borderline_cutoff", 0.15)
             hi = result.get("params", {}).get("exposure_cutoff", 0.25)
-            doc.add_heading("Borderline protease candidates", level=2)
-            doc.add_paragraph(
+            _site_table(
+                borderline, "Borderline protease candidates",
                 f"relSASA between {lo:.2f} and {hi:.2f}: below the exposure "
-                f"cutoff, listed for manual review (not counted as exposed).")
-            table = doc.add_table(rows=1, cols=5)
-            table.style = "Light Grid Accent 1"
-            _header_row(table, ["Position", "AA", "Region", "relSASA", "Protease family"])
-            for site in borderline[:_MAX_TABLE_ROWS]:
-                row = table.add_row()
-                _set_cell(row.cells[0], site.get("pos", ""))
-                _set_cell(row.cells[1], site.get("aa", ""))
-                region = site.get("region", "-")
-                _set_cell(row.cells[2], region,
-                          bold=region.startswith("CDR"),
-                          color=(0xB0, 0x00, 0x00) if region.startswith("CDR") else None)
-                _set_cell(row.cells[3], f"{site.get('rel_sasa', 0.0):.3f}")
-                families = ", ".join(sorted({m.get("protease", "")
-                                             for m in site.get("motifs", [])}))
-                _set_cell(row.cells[4], families)
-                for cell in row.cells:
-                    for p in cell.paragraphs:
-                        for run in p.runs:
-                            run.font.size = _Pt(9)
-            if len(borderline) > _MAX_TABLE_ROWS:
-                doc.add_paragraph(
-                    f"... {len(borderline) - _MAX_TABLE_ROWS} more borderline "
-                    f"sites in the CSV/JSON report.")
+                f"cutoff. The Bond SASA column shows whether the scissile bond "
+                f"would be accessible if the side-chain cutoff were lowered.")
 
         # PTM table
         if ptm_sites:
