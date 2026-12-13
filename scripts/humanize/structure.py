@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
 import statistics
 import subprocess
 from collections import Counter
@@ -63,29 +62,51 @@ class PDBModel:
         ]
 
 
+#: Offset that marks an *encoded* residue key (residue number + insertion
+#: code).  Plain residue numbers are stored bare, so every value below the
+#: offset is an ordinary residue number and every value at or above it carries
+#: an insertion code.  Keeping the two ranges disjoint is what makes the
+#: encoding unambiguous: a plain residue number of 1234 (a large antigen, a
+#: UniProt-based numbering) must never be read as "residue 1 with code X".
+RESSEQ_ENCODED_OFFSET = 1_000_000_000
+
+
 def _encode_resseq_icode(resseq: int, icode: str) -> int:
     """Encode a PDB insertion code into resseq so residues stay unique.
 
     PDB insertion codes (column 27) distinguish residues like 100, 100A,
-    100B that share the same integer residue number.  We fold a non-blank
-    iCode into resseq as ``resseq * 1000 + ord(icode)`` so that 100A →
-    100065 and 100B → 100066, while plain residues (1–999) never collide
-    with the encoded range (≥ 100000).
+    100B that share the same integer residue number.  A non-blank iCode is
+    folded into resseq as ``RESSEQ_ENCODED_OFFSET + resseq * 1000 +
+    ord(icode)`` so that 100A → 100000000065 and 100B → 100000000066.
+    Plain residues are stored as the bare integer.
+
+    The offset keeps the encoded range disjoint from every plausible plain
+    residue number, so the encoding is unambiguous for *any* numbering (the
+    previous ``resseq * 1000 + ord(icode)`` scheme collided with plain
+    numbers >= 1000, and its old ``>= 100000`` decoding threshold silently
+    mis-decoded low insertion codes such as 27A and 52A).
 
     The encoded value is a *unique key only*: it must not be used for
-    numeric ordering (100065 > 101 would put 100A after 101).  Use
+    numeric ordering (100000000065 > 101 would put 100A after 101).  Use
     :func:`resseq_sort_key` for any residue-order operation.
     """
     if icode and icode not in (" ", "\x00", ""):
-        return resseq * 1000 + ord(icode)
+        return RESSEQ_ENCODED_OFFSET + resseq * 1000 + ord(icode)
     return resseq
 
 
 def _decode_resseq_icode(encoded: int) -> Tuple[int, str]:
-    """Inverse of :func:`_encode_resseq_icode` -> (resseq, icode)."""
-    if encoded >= 100000:
-        base, code = divmod(encoded, 1000)
-        return base, (chr(code) if code else " ")
+    """Inverse of :func:`_encode_resseq_icode` -> (resseq, icode).
+
+    Only values at or above :data:`RESSEQ_ENCODED_OFFSET` are decoded, so a
+    plain residue number (however large) is returned unchanged and a low
+    insertion code (27A → 27065, 52A → 52065) is still recovered.
+    """
+    if encoded >= RESSEQ_ENCODED_OFFSET:
+        base, code = divmod(encoded - RESSEQ_ENCODED_OFFSET, 1000)
+        if code:
+            return base, chr(code)
+        return base, " "
     return encoded, " "
 
 

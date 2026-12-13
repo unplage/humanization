@@ -2196,7 +2196,7 @@ def test_structural_score_and_plddt():
     from humanize.structure import (
         PDBAtom, PDBModel, chain_sequence, looks_like_predicted_structure,
         parse_cif_atom_site, plddt_scale_for_model, resseq_sort_key,
-        _encode_resseq_icode, _AA3TO1,
+        _encode_resseq_icode, _decode_resseq_icode, _AA3TO1,
     )
 
     check("noisy-OR accumulates independent evidence",
@@ -2236,6 +2236,18 @@ def test_structural_score_and_plddt():
           and [resseq_sort_key(a.resseq)
                for a in sorted(ins_model.atoms, key=lambda a: resseq_sort_key(a.resseq))]
           == [(99, " "), (100, " "), (100, "A"), (100, "B"), (101, " ")])
+
+    # A plain residue number above 1000 (large antigen, UniProt numbering)
+    # must not be read as an encoded insertion code, and a low insertion code
+    # (27A) must still round-trip.
+    check("a plain residue number above 1000 is not decoded as an insertion code",
+          _decode_resseq_icode(1234) == (1234, " ")
+          and resseq_sort_key(1234) == (1234, " "))
+    check("a low insertion code round-trips",
+          _decode_resseq_icode(_encode_resseq_icode(27, "A")) == (27, "A")
+          and _decode_resseq_icode(_encode_resseq_icode(52, "A")) == (52, "A"))
+    check("plain and insertion-coded numbers stay distinguishable",
+          _encode_resseq_icode(1000, " ") != _encode_resseq_icode(1, "A"))
 
     # mmCIF insertion codes must survive parsing.
     cif = """data_test
@@ -2360,6 +2372,47 @@ def test_netmhciipan_parser():
           all(v > 0 for v in scores.values()) and "H3" in scores)
     check("peptide window mapped past its start", scores.get("H10", 0) >= 0.9,
           str(scores.get("H10")))
+
+
+def test_json_excludes_internal_structure_keys():
+    """The result JSON must never expose internal structure state.
+
+    ``PDBAtom.resseq`` carries an *encoded* key (residue number + insertion
+    code); serialising a model straight into the report would leak values such
+    as 1000027065 that are neither a residue number nor parseable by a
+    consumer.  ``write_json`` builds its payload field by field, and this test
+    locks that boundary: even with a model attached to the chain result, no
+    internal key may appear.
+    """
+    print("result JSON excludes internal structure keys")
+    import json as _json
+    from humanize.report import write_json
+    from humanize.structure import PDBAtom, PDBModel, _encode_resseq_icode
+
+    with tempfile.TemporaryDirectory() as out:
+        result = run_pipeline(
+            os.path.join(ROOT, "data", "examples", "mouse_4d5_fab.fasta"),
+            PipelineConfig(), outdir=out)
+        # Attach a model carrying an encoded insertion-code key, as the
+        # structure-mode path does.
+        model = PDBModel([
+            PDBAtom("CA", "ALA", "H", _encode_resseq_icode(27, "A"),
+                    0.0, 0.0, 0.0),
+        ])
+        for rep in result.chains:
+            rep.donor_structure = (model, "H", {"H27": _encode_resseq_icode(27, "A")})
+        path = os.path.join(out, "guard.json")
+        write_json(path, result)
+        written = os.path.exists(path)
+        with open(path) as fh:
+            text = fh.read()
+
+    check("write_json succeeds with a structure attached", written)
+    for forbidden in ("resseq", "donor_structure", "1000027065", "atoms"):
+        check(f"internal key {forbidden!r} is absent from the result JSON",
+              forbidden not in text)
+    payload = _json.loads(text)
+    check("the JSON payload still parses", isinstance(payload, dict))
 
 
 def test_end_to_end():
@@ -2858,6 +2911,7 @@ def main():
     test_immunogenicity_integration()
     test_netmhciipan_parser()
     test_mpnn_adapter_helpers()
+    test_json_excludes_internal_structure_keys()
     test_end_to_end()
     print()
     if FAILURES:
