@@ -9,9 +9,10 @@ fewest back-mutations" (see docs/improvement_roadmap.md):
 
   2. Minimal reversion set - structure mode: greedy set-cover over the
      framework<->CDR contacts lost when human residues replace donor
-     residues. Only positions that actually support CDR loops are reverted;
-     everything else stays human. Affinity-critical = maximal contact
-     restoration with minimal mutations.
+     residues, counting only contacts made by donor-specific side-chain
+     atoms (shared atoms survive the swap). Only positions that actually
+     support CDR loops are reverted; everything else stays human.
+     Affinity-critical = maximal contact restoration with minimal mutations.
 
   3. Germline matrix variants - framework hopping: grafts on the runner-up
      germlines (top-N), each with its own back-mutation set. Empirically
@@ -27,6 +28,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
+
+from .backmut import _blend_composite
+from .chem_atoms import donor_unique_atoms
 
 from .backmut import BackMutationResult, StructureHints
 from .config import CVI
@@ -82,6 +86,64 @@ class MinimalReversion:
     note: str = ""
 
 
+#: Tier order used by :func:`apply_contact_floor`.
+_TIER_RANK = {"T1": 0, "T2": 1, "T3": 2}
+
+#: Minimum structural score given to a floor-promoted position.  Contact
+#: geometry is real structural evidence, so a promoted position must not keep
+#: the low structural score that justified its T3 demotion; 0.50 sits in the
+#: observed T2 band without pretending to full donor-specific contact weight.
+_T2_STRUCTURAL_FLOOR = 0.50
+
+
+def apply_contact_floor(backmut, minrev, floor: str = "T2"):
+    """Floor every set-cover position at ``floor`` (default T2). [C]
+
+    The set-cover positions are the framework residues whose side chains hold
+    the CDR loops in place.  They are chosen from *contact geometry*, which is
+    independent of the tier ladder; a structure-mode demotion therefore used to
+    push one of them to T3 while the minimal set still listed it.  The
+    production variant (V2 = all T1+T2) would then silently drop a contact the
+    set-cover analysis judged necessary.
+
+    Promoting them back to (at least) T2 makes ``V2 superset-of Vmin`` a
+    property of the ladder itself instead of a post-hoc patch.  Only positions
+    the set-cover actually selected are affected, and only when they sit at T3
+    (T1/T2 and the KEEP_* tiers are left alone).
+
+    Returns the list of promoted positions.
+    """
+    target = minrev.positions if minrev is not None else []
+    if not target:
+        return []
+    rank_limit = _TIER_RANK.get(floor, 1)
+    promoted = []
+    for c in backmut.candidates:
+        if c.position not in target:
+            continue
+        if _TIER_RANK.get(c.tier, len(_TIER_RANK)) <= rank_limit:
+            continue  # already at or above the floor
+        if c.tier not in ("T3",):
+            continue  # never touch KEEP_DONOR / KEEP_HUMAN
+        c.tier = floor
+        # Keep the score channels consistent with the new tier: contact
+        # geometry is structural evidence, so the old (T3-driving) structural
+        # score must be lifted too, and the composite is re-blended from it.
+        # The 40 floor keeps the composite out of the T3 band.
+        c.structural_score = max(c.structural_score, _T2_STRUCTURAL_FLOOR)
+        c.composite = max(
+            _blend_composite(c.structural_score, c.benefit_score,
+                             c.chemical_score),
+            40.0,
+        )
+        c.rationale.append(
+            "contact floor: this position is in the minimal contact-preserving "
+            f"set ({minrev.covered_contacts}/{minrev.total_contacts} contacts); "
+            f"raised from T3 to {floor}")
+        promoted.append(c.position)
+    return promoted
+
+
 def minimal_reversion_set(
     donor: NumberedChain,
     backmut: BackMutationResult,
@@ -92,11 +154,16 @@ def minimal_reversion_set(
 
     Set-cover formulation (structure mode):
       universe  = all (framework position, CDR residue) contact pairs of the
-                  donor structure within 4.5 A, where the framework position
-                  is a back-mutation candidate (donor != human germline);
+                  donor structure within 4.5 A, *mediated by a donor-specific
+                  side-chain atom* (an atom whose chemical role the human
+                  residue lacks), where the framework position is a
+                  back-mutation candidate (donor != human germline);
       each candidate position covers its own contact pairs;
       greedy: repeatedly pick the candidate covering the most uncovered
       pairs; ties broken by higher composite score.
+    Contacts made only by atoms shared with the human residue are unchanged by
+    the swap and therefore cannot justify a back-mutation.  Legacy hints
+    without per-atom partners fall back to the side-chain partner set.
     Without structure data, falls back to Tier-1 positions (structural
     pillars by literature), which is the "minimal safe" set.
     """
@@ -111,7 +178,8 @@ def minimal_reversion_set(
     universe: set = set()
     coverage: Dict[str, set] = {}
     for c in backmut.candidates:
-        partners = structure.cdr_partners(c.position)
+        keep = set(donor_unique_atoms(c.donor_aa, c.human_aa))
+        partners = structure.cdr_partners_via_atoms(c.position, keep)
         if partners:
             pairs = {(c.position, p) for p in partners}
             coverage[c.position] = pairs
@@ -121,7 +189,8 @@ def minimal_reversion_set(
         return MinimalReversion(
             positions=t1,
             method="tier",
-            note="no framework->CDR contacts found for candidates; fell back to Tier-1",
+            note="no framework->CDR contacts via donor-specific atoms; "
+                 "fell back to Tier-1",
         )
 
     remaining = set(universe)

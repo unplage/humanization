@@ -1853,6 +1853,17 @@ def test_multi_model_consensus_fields():
         check("consensus preserves side-chain loop distances",
               "CDR1" in cons.loop_min_dist_sc("H4"),
               str(cons.loop_min_dist_sc("H4")))
+        check("consensus preserves sidechain exposure",
+              "H6" in cons.data.get("rel_sasa_sc", {}),
+              str(cons.data.get("rel_sasa_sc")))
+        check("consensus preserves atom contact profile",
+              "H4" in cons.data.get("sidechain_atom_contacts", {})
+              and "cdr" in cons.data["sidechain_atom_contacts"]["H4"],
+              str(cons.data.get("sidechain_atom_contacts")))
+        check("consensus atom contacts carry CDR partner lists",
+              all("partners" in info for info in
+                  cons.data["sidechain_atom_contacts"]["H4"]["cdr"].values()),
+              str(cons.data["sidechain_atom_contacts"]["H4"]["cdr"]))
 
 
 def test_tool_kabat_mapping():
@@ -2854,6 +2865,338 @@ def test_fr4_cdr3_specific_contact():
                                    hints_legacy_alone, "kabat") is None)
 
 
+def test_atom_level_necessity_and_scoring():
+    """Atom-level necessity (synthetic StructureHints + public 4D5 sequence):
+    donor-specific vs shared-atom contacts, functional gating, conservative
+    swap discount, noisy-OR independence and corrected conservation semantics.
+    """
+    print("atom-level necessity and scoring")
+    from humanize.backmut import (
+        StructureHints, _atom_contact_assessment, _is_conservative_swap,
+    )
+    from humanize.chem_atoms import (
+        donor_unique_atoms, human_polar_liability, canonical_atom,
+    )
+    from humanize.conservation import calculate_functional_conservation
+
+    # ---- chemical atom equivalence ----
+    check("Ser OG and Thr OG1 are the same hydroxyl role",
+          canonical_atom("S", "OG") == canonical_atom("T", "OG1") == "OH")
+    check("Thr vs Ser donor-unique atom is only the methyl",
+          donor_unique_atoms("T", "S") == ["CG2"],
+          str(donor_unique_atoms("T", "S")))
+    check("Ala vs Ser donor has no unique side-chain atom",
+          donor_unique_atoms("A", "S") == [],
+          str(donor_unique_atoms("A", "S")))
+    check("Ser vs Ala human-specific OH is a polar liability",
+          human_polar_liability("A", "S") == ["OG"],
+          str(human_polar_liability("A", "S")))
+    check("T<->S / I<->V are conservative, S<->A is disruptive",
+          _is_conservative_swap("T", "S")
+          and _is_conservative_swap("I", "V")
+          and not _is_conservative_swap("S", "A"))
+
+    # ---- donor-specific vs shared-atom contact (H30: donor T -> human S) ----
+    db = load_germline_db(os.path.join(ROOT, "data", "germline"))
+    ch = number_heavy(M4D5_VH)
+    vg = [g for g in db.v_genes if g.gene_id == "IGHV3-66*01"][0]
+    base_hints = {"buried": {"H30": False}, "rel_sasa": {"H30": 0.5}}
+    shared = StructureHints(dict(base_hints, **{
+        "cdr_contact": {"H30": True},
+        "cdr_contact_sc": {"H30": True},
+        "cdr_partners_sc": {"H30": ["H50"]},
+        "sidechain_atom_contacts": {"H30": {"cdr": {
+            "OG1": {"d": 3.2, "d_sc": 3.2, "n": 1}}}},
+    }))
+    specific = StructureHints(dict(base_hints, **{
+        "cdr_contact": {"H30": True},
+        "cdr_contact_sc": {"H30": True},
+        "cdr_partners_sc": {"H30": ["H50", "H58"]},
+        "sidechain_atom_contacts": {"H30": {"cdr": {
+            "CG2": {"d": 2.9, "d_sc": 2.9, "n": 2}}}},
+    }))
+    legacy = StructureHints(dict(base_hints, **{
+        "cdr_contact": {"H30": True},
+        "cdr_contact_sc": {"H30": True},
+        "cdr_partners_sc": {"H30": ["H50"]},
+    }))
+    a_sh = _atom_contact_assessment(shared, "H30", "T", "S", False)
+    a_sp = _atom_contact_assessment(specific, "H30", "T", "S", False)
+    check("shared-atom single contact is not functional",
+          a_sh is not None and not a_sh["functional"]
+          and a_sh["cdr_weight"] < 0.45, str(a_sh))
+    check("donor-specific multi-partner contact is functional",
+          a_sp is not None and a_sp["functional"]
+          and a_sp["donor_specific_cdr"] and a_sp["cdr_weight"] >= 0.45,
+          str(a_sp))
+    check("legacy hints lack atom profile (fallback path)",
+          not legacy.has_atom_contacts())
+
+    def cand(hints):
+        bm = analyze_backmutations(ch, vg, structure=hints)
+        return next((c for c in bm.candidates if c.position == "H30"), None)
+
+    c_sh, c_sp, c_leg = cand(shared), cand(specific), cand(legacy)
+    check("shared-atom contact scores far below donor-specific",
+          c_sh is not None and c_sp is not None
+          and c_sh.structural_score < c_sp.structural_score,
+          f"{c_sh.structural_score if c_sh else None} vs "
+          f"{c_sp.structural_score if c_sp else None}")
+    check("shared-atom weak contact demoted to T3",
+          c_sh is not None and c_sh.tier == "T3",
+          str(c_sh.tier if c_sh else None))
+    check("donor-specific contact stays T1/T2",
+          c_sp is not None and c_sp.tier in ("T1", "T2"),
+          str(c_sp.tier if c_sp else None))
+    check("atom-aware shared contact scores below legacy boolean contact",
+          c_sh is not None and c_leg is not None
+          and c_sh.structural_score < c_leg.structural_score,
+          f"{c_sh.structural_score if c_sh else None} vs "
+          f"{c_leg.structural_score if c_leg else None}")
+    check("shared-atom rationale notes substitution retains the contact",
+          c_sh is not None and any("shared with the human residue" in r
+                                   for r in c_sh.rationale),
+          str(c_sh.rationale if c_sh else None))
+
+    # ---- reverse-direction: buried human-specific polar atom ----
+    hp = StructureHints({
+        "buried": {"H49": True},
+        "sidechain_atom_contacts": {"H49": {}},
+    })
+    a_hp = _atom_contact_assessment(hp, "H49", "G", "S", True)
+    check("buried human-specific polar atom is functional evidence",
+          a_hp is not None and a_hp["human_polar_penalty"]
+          and a_hp["functional"], str(a_hp))
+
+    # ---- conservation semantics ----
+    donor = number_heavy(M4D5_VH)
+    cs = calculate_functional_conservation("H30", "H", db, donor)
+    check("conservation returns position_constraint and donor_frequency",
+          "position_constraint" in cs and "donor_frequency" in cs
+          and 0.0 <= cs["donor_frequency"] <= 1.0
+          and 0.0 <= cs["position_constraint"] <= 1.0, str(cs))
+
+    class _FakeStruct:
+        def plddt(self, p):
+            return 99.0
+
+        def rel_sasa(self, p):
+            return None
+
+        def rel_sasa_sc(self, p):
+            return None
+
+        def buried(self, c, p):
+            return None
+
+    cs2 = calculate_functional_conservation("H30", "H", db, donor, _FakeStruct())
+    check("pLDDT is not treated as structural constraint",
+          cs2["structural_constraint"] == 0.5,
+          str(cs2["structural_constraint"]))
+
+
+def test_sidechain_exposure_and_hints():
+    """Side-chain relative exposure (improvement 7): a buried side chain is
+    less exposed than an isolated one, and compute_hints emits rel_sasa_sc and
+    the atom-level contact profile."""
+    print("side-chain exposure and hints")
+    from humanize.structure import (
+        PDBAtom, PDBModel, _sidechain_relative_exposure, compute_hints,
+    )
+
+    def ala(resseq, x, y=0.0, z=0.0):
+        return [
+            PDBAtom("N", "ALA", "A", resseq, x - 1.2, y, z),
+            PDBAtom("CA", "ALA", "A", resseq, x, y, z),
+            PDBAtom("C", "ALA", "A", resseq, x + 1.2, y, z),
+            PDBAtom("O", "ALA", "A", resseq, x + 2.0, y + 0.8, z),
+            PDBAtom("CB", "ALA", "A", resseq, x, y + 1.5, z),
+        ]
+
+    m_exp = PDBModel(atoms=ala(1, 0.0))
+    r_exp = _sidechain_relative_exposure(m_exp, "A", {1: "H1"})
+    # surround the CB of residue 1 with a shell of CB atoms (Fibonacci sphere)
+    shell = []
+    n = 24
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    for k in range(n):
+        yy = 1.0 - 2.0 * k / (n - 1)
+        rr = math.sqrt(max(0.0, 1.0 - yy * yy))
+        th = golden * k
+        shell.append(PDBAtom("CB", "ALA", "A", 10 + k,
+                             2.8 * math.cos(th) * rr,
+                             1.5 + 2.8 * yy,
+                             2.8 * math.sin(th) * rr))
+    m_bur = PDBModel(atoms=ala(1, 0.0) + shell)
+    r_bur = _sidechain_relative_exposure(m_bur, "A", {1: "H1"})
+    check("side-chain exposure returned for mapped residue",
+          "H1" in r_exp and "H1" in r_bur)
+    check("buried side chain less exposed than isolated side chain",
+          r_bur["H1"] < r_exp["H1"],
+          f"{r_bur['H1']} vs {r_exp['H1']}")
+    check("side-chain exposure is on the 0-1 scale",
+          0.0 <= r_bur["H1"] <= 1.0 and 0.0 <= r_exp["H1"] <= 1.0,
+          f"{r_bur['H1']}, {r_exp['H1']}")
+    check("side-chain exposure is normalised by the side-chain reference",
+          r_exp["H1"] > 0.6, str(r_exp["H1"]))
+
+    hints = compute_hints(m_exp, "A", {"H1": 1}, {})
+    check("compute_hints emits rel_sasa_sc", "rel_sasa_sc" in hints.data)
+    check("sidechain exposure accessible", hints.rel_sasa_sc("H1") is not None)
+    check("compute_hints emits atom contact profile",
+          hints.has_atom_contacts())
+
+
+def test_portable_invariance_and_v2_covers_vmin():
+    """Must-fix regressions: (1) the portable no-structure path must keep its
+    released scores, (2) StructureHints({}) must behave exactly like
+    structure=None, (3) the production variant V2 must cover Vmin."""
+    print("portable invariance and V2 superset Vmin")
+    db = load_germline_db(os.path.join(ROOT, "data", "germline"))
+    ch = number_heavy(M4D5_VH)
+    gene = [g for g in db.v_genes if g.gene_id == "IGHV3-66*01"][0]
+    none_bm = analyze_backmutations(ch, gene)
+    empty_bm = analyze_backmutations(ch, gene, structure=StructureHints({}))
+
+    def key(bm):
+        return {c.position: (c.tier, round(c.structural_score, 6),
+                             round(c.composite, 6)) for c in bm.candidates}
+
+    a, b = key(none_bm), key(empty_bm)
+    check("structure=None equals empty StructureHints", a == b,
+          str([p for p in a if a[p] != b.get(p)]))
+
+    h30 = next(c for c in none_bm.candidates if c.position == "H30")
+    check("portable H30 keeps its released score (no structure-only discount)",
+          round(h30.structural_score, 2) == 0.85,
+          f"structural={h30.structural_score} composite={h30.composite}")
+
+    with tempfile.TemporaryDirectory() as work:
+        result = run_pipeline(
+            os.path.join(ROOT, "data", "examples", "mouse_4d5_fab.fasta"),
+            PipelineConfig(), outdir=work)
+        bad = []
+        for rep in result.chains:
+            by_name = {v.name: set(v.backmutations) for v in rep.variants}
+            v2 = next((s for n, s in by_name.items() if n.endswith("_V2")), None)
+            vmin = next((s for n, s in by_name.items() if n.endswith("_Vmin")), None)
+            if v2 is not None and vmin is not None and not vmin <= v2:
+                bad.append((rep.input_chain.name, sorted(vmin - v2)))
+        check("V2 covers Vmin on every chain", not bad, str(bad))
+
+
+def test_contact_floor_and_v2c():
+    """[C] set-cover positions are floored at T2 so that V2 (T1+T2) can never
+    drop a contact the minimal set requires; [B] V2c is the explicit fallback
+    variant when that invariant still fails."""
+    print("contact floor and V2c")
+    from humanize.backmut import BackMutationCandidate, BackMutationResult
+    from humanize.minimal import MinimalReversion, apply_contact_floor
+
+    def cand(pos, donor, human, tier, composite, features=()):
+        return BackMutationCandidate(pos, donor, human, list(features),
+                                     0.5, 0.4, 0.0, composite, tier)
+
+    cands = [
+        cand("H30", "N", "S", "T3", 26.1, ("vernier",)),
+        cand("H49", "A", "S", "T1", 64.0, ("interface_core",)),
+        cand("H15", "K", "G", "T3", 15.0),
+    ]
+    bm = BackMutationResult("H", cands, None)
+    minrev = MinimalReversion(positions=["H30", "H49"], covered_contacts=9,
+                              total_contacts=9, method="set_cover")
+    promoted = apply_contact_floor(bm, minrev)
+    check("set-cover T3 position floored to T2", promoted == ["H30"], str(promoted))
+    check("floored position is T2", cands[0].tier == "T2", cands[0].tier)
+    check("floored composite sits in the T2 band",
+          cands[0].composite >= 40.0, str(cands[0].composite))
+    check("floored structural score is lifted out of the T3 band",
+          cands[0].structural_score >= 0.5, str(cands[0].structural_score))
+    check("floor leaves a rationale trail",
+          any("contact floor" in r for r in cands[0].rationale), str(cands[0].rationale))
+    check("T1 set-cover position untouched", cands[1].tier == "T1")
+    check("non set-cover T3 untouched", cands[2].tier == "T3")
+    check("floor is a no-op without a set-cover set",
+          apply_contact_floor(bm, MinimalReversion()) == [])
+
+    # [B] V2c is emitted only when V2 misses the contact-preserving set
+    from humanize.variants import Variant, ensure_contact_cover
+
+    class _Fake:
+        def __init__(self, name, positions):
+            self.name = name
+            self.backmutations = positions
+            self.description = ""
+
+    def build(positions, name, desc):
+        return _Fake(name, positions)
+
+    covered = [_Fake("H_V2", ["H49", "H73", "H30"])]
+    check("no V2c when V2 already covers the set",
+          ensure_contact_cover(covered, "H", minrev, build) == []
+          and len(covered) == 1, str(covered))
+
+    uncovered = [_Fake("H_V2", ["H49", "H73"])]
+    added = ensure_contact_cover(uncovered, "H", minrev, build)
+    check("V2c emitted when V2 misses a contact position",
+          added == ["H30"] and uncovered[-1].name == "H_V2c"
+          and set(uncovered[-1].backmutations) == {"H49", "H73", "H30"},
+          str([(v.name, v.backmutations) for v in uncovered]))
+
+
+def test_set_cover_donor_specific_contacts():
+    """The set-cover universe counts only contacts made by donor-specific
+    side-chain atoms; shared-atom contacts survive the swap and must not
+    force a reversion."""
+    print("set-cover donor-specific contacts")
+    from humanize.backmut import StructureHints, analyze_backmutations
+    from humanize.germline import load_germline_db
+    from humanize.minimal import minimal_reversion_set
+
+    db = load_germline_db(os.path.join(ROOT, "data", "germline"))
+    ch = number_heavy(M4D5_VH)
+    vg = [g for g in db.v_genes if g.gene_id == "IGHV3-66*01"][0]
+
+    shared = StructureHints({
+        "cdr_partners": {"H30": ["H50"]},
+        "cdr_partners_sc": {"H30": ["H50"]},
+        "sidechain_atom_contacts": {"H30": {"cdr": {
+            "OG1": {"d": 3.2, "d_sc": 3.2, "n": 1,
+                    "partners": ["H50"]}}}},
+    })
+    specific = StructureHints({
+        "cdr_partners": {"H30": ["H50", "H58"]},
+        "cdr_partners_sc": {"H30": ["H50", "H58"]},
+        "sidechain_atom_contacts": {"H30": {"cdr": {
+            "OG1": {"d": 3.2, "d_sc": 3.2, "n": 1,
+                    "partners": ["H50"]},
+            "CG2": {"d": 2.9, "d_sc": 2.9, "n": 1,
+                    "partners": ["H58"]}}}},
+    })
+
+    bm_sh = analyze_backmutations(ch, vg, structure=shared)
+    mr_sh = minimal_reversion_set(ch, bm_sh, structure=shared)
+    check("shared-atom-only contact is not a set-cover requirement",
+          mr_sh.method == "tier" and mr_sh.total_contacts == 0
+          and "H30" not in mr_sh.positions,
+          f"{mr_sh.method} {mr_sh.positions} {mr_sh.total_contacts}")
+
+    bm_sp = analyze_backmutations(ch, vg, structure=specific)
+    mr_sp = minimal_reversion_set(ch, bm_sp, structure=specific)
+    check("donor-specific atom contact enters the set-cover universe",
+          mr_sp.method == "set_cover" and mr_sp.total_contacts == 1
+          and "H30" in mr_sp.positions,
+          f"{mr_sp.method} {mr_sp.positions} {mr_sp.total_contacts}")
+
+    legacy = StructureHints({"cdr_partners": {"H30": ["H50"]},
+                             "cdr_partners_sc": {"H30": ["H50"]}})
+    bm_leg = analyze_backmutations(ch, vg, structure=legacy)
+    mr_leg = minimal_reversion_set(ch, bm_leg, structure=legacy)
+    check("legacy hints fall back to side-chain partner sets",
+          mr_leg.method == "set_cover" and "H30" in mr_leg.positions,
+          f"{mr_leg.method} {mr_leg.positions}")
+
+
 def main():
     test_numbering()
     test_chemical_liability_delta()
@@ -2899,6 +3242,11 @@ def main():
     test_fr_insertion_interactive_override()
     test_step3_structure_tier_rules()
     test_loop_class_weighting()
+    test_atom_level_necessity_and_scoring()
+    test_sidechain_exposure_and_hints()
+    test_portable_invariance_and_v2_covers_vmin()
+    test_contact_floor_and_v2c()
+    test_set_cover_donor_specific_contacts()
     test_multi_model_consensus_fields()
     test_structure_rmsd_engine()
     test_af3_variant_rmsd_wiring()

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import glob
 import os
 import shutil
 import sys
@@ -73,6 +74,8 @@ def cmd_run(args):
             script=args.mpnn_script or "protein_mpnn.py",
             python_bin=args.mpnn_python or "",
             chains_to_design=args.mpnn_chains or "",
+            temperature=getattr(args, "mpnn_temperature", 0.1),
+            structure=getattr(args, "mpnn_structure", "") or None,
             outdir=os.path.join(args.outdir, "mpnn"),
         ),
         interactive_indel=getattr(args, 'interactive_indel', False),
@@ -360,6 +363,12 @@ def _find_proteinmpnn_repo():
         os.path.expanduser("~/ProteinMPNN-main"),
         os.path.expanduser("~/ProteinMPNN/vanilla_proteinmpnn"),
     ]
+    # A ProteinMPNN release tarball unpacked inside a conda env (a common
+    # server layout: .../envs/proteinMPNN/ProteinMPNN-main) is a valid checkout.
+    for pat in ("~/miniconda3/envs/*/ProteinMPNN*", "~/*/ProteinMPNN-main"):
+        for c in sorted(glob.glob(os.path.expanduser(pat))):
+            if os.path.isdir(c):
+                cands.append(c)
     for c in cands:
         c = os.path.abspath(os.path.expanduser(c))
         if os.path.isfile(os.path.join(c, "protein_mpnn_run.py")):
@@ -552,6 +561,14 @@ def main(argv=None):
     p_run.add_argument("--mpnn-chains", default="",
                        help="PDB chain id(s) to design with ProteinMPNN "
                             "(default: auto-detect from the structure)")
+    p_run.add_argument("--mpnn-structure", default="",
+                       help="structure used for Step-4 ProteinMPNN (default: "
+                            "the --donor-structure). Point this at a V0/V2 model "
+                            "so the designs are sampled on the humanized sequence")
+    p_run.add_argument("--mpnn-temperature", type=float, default=0.1,
+                       help="ProteinMPNN sampling temperature for Step-4 "
+                            "liability redesign (default 0.1; 0.2-0.3 explores "
+                            "substitutions that remove the motif)")
     p_run.add_argument("--interactive-indel", action="store_true",
                        help="enable interactive FR indel selection (VH+VL)")
     p_run.add_argument("--af3-rmsd", action="store_true",

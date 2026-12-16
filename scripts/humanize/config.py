@@ -186,6 +186,70 @@ STRUCTURAL_CONTACT_WEIGHTS = {
     "cdr_contact_bb": 0.30,   # backbone-only CDR contact (beta-sheet geometry)
 }
 
+# Atom-level functional-contact quality (structure mode).
+#
+# A residue-level boolean ("the side chain touches the CDR") treats one weak
+# hydrogen bond through an atom that human and donor share (e.g. a hydroxyl)
+# exactly like several strong contacts through donor-specific atoms.  With a
+# per-atom contact profile the weight is graded instead:
+#   * donor-specific atoms in contact  -> donor_specific_max (strong)
+#   * contact only via atoms shared with the human residue -> shared_sc_max
+#     (or shared_bb_max for backbone-only), i.e. the substitution keeps it
+#   * geometry: full strength at <= distance_strong, decaying to 0 at
+#     distance_cutoff
+#   * contact count: one CDR partner is down-weighted (count_single), >=2
+#     partners use count_multi
+# "functional" (which can suppress exposure demotion) requires
+# functional_min_weight; a single weak shared-atom contact falls below it.
+CONTACT_QUALITY = {
+    "donor_specific_max": 0.85,
+    "shared_sc_max": 0.40,
+    "shared_bb_max": 0.30,
+    "distance_strong": 3.0,
+    "distance_cutoff": 4.5,
+    "count_single": 0.70,
+    "count_multi": 1.00,
+    "functional_min_weight": 0.45,
+    # A buried human-unique polar atom (e.g. an extra hydroxyl in the core) is
+    # a desolvation liability; reverting it away is bi-directional evidence.
+    "human_polar_buried_weight": 0.45,
+}
+
+# Substitution conservativeness (structure mode).  A near-isosteric swap that
+# keeps charge / H-bond class and changes volume by at most max_volume_strain
+# is structurally low-risk; without a donor-specific functional contact it
+# must not keep full structural weight.  Disruptive or donor-specific swaps
+# keep a factor of 1.0.
+SWAP_CONSERVATIVENESS = {
+    "conservative_factor": 0.65,
+    "max_volume_strain": 30.0,
+}
+
+# Side-chain SASA burial classification (structure mode).  Side-chain
+# accessibility is the quantity that decides whether a side-chain swap can
+# perturb packing; whole-residue relSASA is dominated by the backbone and can
+# label an exposed-loop/buried-side-chain position "exposed".  The value is
+# side-chain-atom SASA / the NACCESS Ala-X-Ala maximum *side-chain* SASA
+# (structure.SIDECHAIN_REF_SASA), so 0.20 is the conventional 20 % side-chain
+# RSA burial cut-off; the 0.15-0.25 dead band adds hysteresis around it.
+SIDECHAIN_BURIAL = {
+    "buried_below": 0.20,
+    "deadband_low": 0.15,
+    "deadband_high": 0.25,
+}
+
+# Positional conservation threshold (see conservation.py): a human germline
+# position dominated by one residue (position_constraint >= threshold) where
+# the donor residue is rare (donor_frequency <= max_donor_frequency) means a
+# back-mutation moves away from the conserved human residue.  Without a
+# donor-specific functional contact the literature-only structural weight is
+# discounted by conserved_position_factor.
+CONSERVATION_THRESHOLDS = {
+    "position_constraint_min": 0.80,
+    "donor_frequency_max": 0.20,
+    "conserved_position_factor": 0.80,
+}
+
 # Multiplier applied to the noisy-OR structural evidence as a function of
 # solvent exposure: a side-chain swap at a buried position perturbs packing
 # (boost), while an exposed one usually does not (down-weight). `unknown`

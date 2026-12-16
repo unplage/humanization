@@ -21,13 +21,20 @@ from typing import Dict, List, Optional, Tuple
 
 from .config import (
     CHEMICAL_EXPOSURE_WEIGHT,
+    CONSERVATION_THRESHOLDS,
     CONSERVED_DISULFIDE_CYS,
+    CONTACT_QUALITY,
     EMPIRICAL_NO_EFFECT_NOTE,
     FR4_STRUCTURAL_WEIGHTS,
     FR4_REVERSION_THRESHOLD,
     STRUCTURAL_CONTACT_WEIGHTS,
     STRUCTURAL_EXPOSURE_FACTOR,
+    SWAP_CONSERVATIVENESS,
     WEIGHTS,
+)
+from .chem_atoms import (
+    donor_unique_atoms,
+    human_polar_liability,
 )
 from .learning import effect_thresholds
 from .germline import GermlineDB, GermlineGene
@@ -96,6 +103,20 @@ def _is_disruptive_swap(donor_aa: str, human_aa: str) -> bool:
     if donor_aa == "P" or human_aa == "P":
         return True
     return False
+
+
+def _is_conservative_swap(donor_aa: str, human_aa: str,
+                          strained: bool = False) -> bool:
+    """True for a low-risk near-isosteric swap (same charge/H-bond class and
+    small volume change, not structurally strained). Such a swap keeps full
+    structural weight only when a donor-specific functional contact exists.
+    """
+    if strained or _is_disruptive_swap(donor_aa, human_aa):
+        return False
+    strain = _volume_strain(donor_aa, human_aa)
+    if strain is None:
+        return False
+    return strain <= SWAP_CONSERVATIVENESS["max_volume_strain"]
 
 
 def _pos_num(pos: str) -> int:
@@ -172,6 +193,157 @@ def _contact_evidence_weight(sc_contact: Optional[bool]) -> float:
     """
     return STRUCTURAL_CONTACT_WEIGHTS[
         "cdr_contact_sc" if sc_contact else "cdr_contact_bb"]
+
+
+def _contact_geometry_factor(dist: Optional[float]) -> float:
+    """Continuous distance factor: 1.0 at <= distance_strong, 0 at cutoff."""
+    if dist is None:
+        return 0.0
+    strong = CONTACT_QUALITY["distance_strong"]
+    cut = CONTACT_QUALITY["distance_cutoff"]
+    span = max(cut - strong, 1e-6)
+    return max(0.0, min(1.0, (cut - float(dist)) / span))
+
+
+def _contact_count_factor(n_partners: int) -> float:
+    return (CONTACT_QUALITY["count_single"] if n_partners <= 1
+            else CONTACT_QUALITY["count_multi"])
+
+
+def _atom_contact_assessment(
+    structure,
+    pos: str,
+    donor_aa: str,
+    human_aa: str,
+    buried: Optional[bool],
+) -> Optional[dict]:
+    """Atom-level functional-contact assessment for one candidate position.
+
+    Returns None when the structure hints do not carry the per-atom profile
+    (callers then use the legacy residue-level contact weights unchanged).
+
+    Otherwise grades each side-chain contact channel (CDR / antigen / VH-VL
+    partner) by:
+      * whether the contact is made by a **donor-specific** chemical atom
+        (chem_atoms.donor_unique_atoms) or only by an atom the human residue
+        also has (e.g. a shared hydroxyl -> the substitution keeps the bond);
+      * continuous contact distance (strong -> cutoff);
+      * number of distinct partners (one weak partner is down-weighted).
+    Also detects the reverse-direction signal: the human residue adds a polar
+    atom that sits buried in the core (desolvation liability to revert away).
+    """
+    if structure is None or not hasattr(structure, "has_atom_contacts"):
+        return None
+    if not structure.has_atom_contacts():
+        return None
+    prof = structure.sidechain_atom_contacts(pos)
+    w = WEIGHTS["structural"]
+    d_unique = set(donor_unique_atoms(donor_aa, human_aa))
+
+    notes: List[str] = []
+    cdr_map = prof.get("cdr") or {}
+
+    def _best_geom(entries, only_donor_specific=False):
+        best = 0.0
+        for atom, info in entries:
+            if only_donor_specific and atom not in d_unique:
+                continue
+            d = info.get("d_sc")
+            if d is None:
+                d = info.get("d")
+            g = _contact_geometry_factor(d)
+            if g > best:
+                best = g
+        return best
+
+    cdr_partners = structure.cdr_partners_sc(pos) if hasattr(structure, "cdr_partners_sc") else set()
+    n_partners = len(cdr_partners) if cdr_partners else 0
+    if not n_partners and cdr_map:
+        n_partners = max(int(v.get("n", 1)) for v in cdr_map.values())
+
+    donor_specific_cdr = bool(d_unique & set(cdr_map))
+    cdr_weight = 0.0
+    cdr_functional = False
+    if cdr_map:
+        if donor_specific_cdr:
+            best_geom = _best_geom(cdr_map.items(), only_donor_specific=True)
+            cdr_weight = (CONTACT_QUALITY["donor_specific_max"]
+                          * best_geom * _contact_count_factor(n_partners))
+            notes.append("Atom-level: donor-specific side-chain atom contacts CDR")
+        else:
+            has_sc_partner = any(v.get("d_sc") is not None for v in cdr_map.values())
+            base = (CONTACT_QUALITY["shared_sc_max"] if has_sc_partner
+                    else CONTACT_QUALITY["shared_bb_max"])
+            best_geom = _best_geom(cdr_map.items())
+            cdr_weight = base * (0.4 + 0.6 * best_geom) * _contact_count_factor(n_partners)
+            if not donor_specific_cdr:
+                notes.append(
+                    "Atom-level: CDR contact only via atoms shared with the "
+                    "human residue (substitution retains the contact)")
+        cdr_weight = round(cdr_weight, 4)
+        cdr_functional = cdr_weight >= CONTACT_QUALITY["functional_min_weight"]
+
+    # antigen channel
+    ag_map = prof.get("antigen") or {}
+    ag_weight = 0.0
+    donor_specific_ag = bool(d_unique & set(ag_map))
+    if ag_map:
+        if donor_specific_ag:
+            dmin = min(v for a, v in ag_map.items() if a in d_unique)
+            ag_weight = w["antigen_contact"] * _contact_geometry_factor(dmin)
+        else:
+            dmin = min(ag_map.values())
+            ag_weight = CONTACT_QUALITY["shared_sc_max"] * (
+                0.4 + 0.6 * _contact_geometry_factor(dmin))
+        ag_weight = round(ag_weight, 4)
+
+    # VH/VL partner channel
+    pa_map = prof.get("partner") or {}
+    partner_weight = 0.0
+    donor_specific_pa = bool(d_unique & set(pa_map))
+    if pa_map:
+        if donor_specific_pa:
+            dmin = min(v for a, v in pa_map.items() if a in d_unique)
+            partner_weight = w["vhvl_contact"] * _contact_geometry_factor(dmin)
+        else:
+            dmin = min(pa_map.values())
+            partner_weight = CONTACT_QUALITY["shared_sc_max"] * (
+                0.4 + 0.6 * _contact_geometry_factor(dmin))
+        partner_weight = round(partner_weight, 4)
+
+    # reverse direction: human residue adds a buried polar atom
+    human_polar = human_polar_liability(donor_aa, human_aa)
+    human_polar_penalty = bool(human_polar) and buried is True
+    if human_polar_penalty:
+        notes.append(
+            "Atom-level: human residue adds a buried polar atom "
+            f"({','.join(human_polar)}); reverting removes a core "
+            "desolvation liability")
+
+    min_cdr_dist = (min(v["d"] for v in cdr_map.values()) if cdr_map else None)
+    ag_functional = ag_weight >= CONTACT_QUALITY["functional_min_weight"]
+    partner_functional = partner_weight >= CONTACT_QUALITY["functional_min_weight"]
+    functional = bool(cdr_functional or ag_functional or partner_functional
+                      or human_polar_penalty)
+
+    return {
+        "available": True,
+        "cdr_weight": cdr_weight,
+        "cdr_functional": cdr_functional,
+        "ag_weight": ag_weight,
+        "ag_functional": ag_functional,
+        "partner_weight": partner_weight,
+        "partner_functional": partner_functional,
+        "donor_specific_cdr": donor_specific_cdr,
+        "donor_specific_ag": donor_specific_ag,
+        "donor_specific_partner": donor_specific_pa,
+        "human_polar_penalty": human_polar_penalty,
+        "shared_only_contact": bool(cdr_map) and not donor_specific_cdr,
+        "functional": functional,
+        "n_cdr_partners": n_partners,
+        "min_cdr_dist": min_cdr_dist,
+        "notes": notes,
+    }
 
 
 def _structural_exposure_factor(rel_sasa: Optional[float],
@@ -315,8 +487,11 @@ class StructureHints:
       antigen_contact {pos: bool}      framework/CDR residue contacts antigen
       cdr_partners    {fr_pos: [cdr_pos, ...]}  which CDR residues a
                        framework residue contacts (heavy atom < 4.5 A)
-      cdr_partners_sc {fr_pos: [cdr_pos, ...]}  side-chain-mediated subset
-      plddt           {pos: float}     AF3 confidence score (B-factor)
+       cdr_partners_sc {fr_pos: [cdr_pos, ...]}  side-chain-mediated subset
+       sidechain_atom_contacts {fr_pos: {"cdr"|"antigen"|"partner"|"packing":
+                        {atom: {...}}}}  per-atom profile; the "cdr" channel
+                        also records which CDR positions each atom contacts
+       plddt           {pos: float}     AF3 confidence score (B-factor)
       rel_sasa        {pos: float}     relative SASA (0-1)
       sasa_method     {str}            "freesasa" / "shrake-rupley" / both
       disulfide       {pos: partner_pos} verified SG-SG bonded Cys pairs
@@ -372,6 +547,33 @@ class StructureHints:
         v = d.get(pos) or []
         return set(v)
 
+    def cdr_partners_via_atoms(self, pos: str,
+                               keep_atoms: Optional[set] = None) -> set:
+        """CDR positions contacted through the given side-chain atoms.
+
+        ``keep_atoms`` restricts the contact to chemically donor-specific
+        atoms (see :func:`chem_atoms.donor_unique_atoms`).  Contacts made only
+        by atoms shared with the human residue are unchanged by the swap and
+        must not drive a back-mutation.  Legacy hints without per-atom partner
+        lists fall back to the side-chain then all-atom partner sets; an empty
+        ``keep_atoms`` set with per-atom data correctly yields no partners.
+        """
+        prof = (self.data.get("sidechain_atom_contacts") or {}).get(pos) or {}
+        cdr = prof.get("cdr") or {}
+        partners: set = set()
+        has_atom_info = False
+        for atom, info in cdr.items():
+            if not isinstance(info, dict) or info.get("partners") is None:
+                continue
+            has_atom_info = True
+            if keep_atoms is not None and atom not in keep_atoms:
+                continue
+            partners.update(info.get("partners") or [])
+        if has_atom_info:
+            return partners
+        sc = self.cdr_partners_sc(pos)
+        return sc if sc else self.cdr_partners(pos)
+
     def plddt(self, pos: str) -> Optional[float]:
         """AF3 confidence score for this position (0-100)."""
         d = self.data.get("plddt")
@@ -381,6 +583,26 @@ class StructureHints:
         """Relative SASA for this position (0-1)."""
         d = self.data.get("rel_sasa")
         return d.get(pos) if d else None
+
+    def rel_sasa_sc(self, pos: str) -> Optional[float]:
+        """Side-chain-only relative exposure (0-1), None when unavailable."""
+        d = self.data.get("rel_sasa_sc")
+        v = d.get(pos) if d else None
+        return float(v) if isinstance(v, (int, float)) else None
+
+    def sidechain_atom_contacts(self, pos: str) -> Dict[str, dict]:
+        """Per-atom side-chain contact profile for one position.
+
+        ``{channel: {atom_name: value}}`` where channel is ``"cdr"``
+        (``{d, d_sc, n}``), ``"antigen"`` / ``"partner"`` (min distance) or
+        ``"packing"`` (framework side-chain neighbour count).
+        """
+        d = self.data.get("sidechain_atom_contacts") or {}
+        return dict(d.get(pos) or {})
+
+    def has_atom_contacts(self) -> bool:
+        """True when the structure hints carry the atom-level contact profile."""
+        return "sidechain_atom_contacts" in self.data
 
     def has_disulfide_data(self) -> bool:
         """True when a structure was analysed for SG-SG bonds."""
@@ -444,6 +666,11 @@ class StructureHints:
         "maximally exposed" discarded most of the measured information and
         over-credited the immunogenicity benefit at intermediate exposure.
         """
+        d = self.data.get("rel_sasa_sc")
+        if d is not None:
+            rel = d.get(pos)
+            if isinstance(rel, (int, float)):
+                return min(0.85, max(0.15, float(rel)))
         d = self.data.get("rel_sasa")
         if d is not None:
             rel = d.get(pos)
@@ -778,7 +1005,23 @@ def analyze_backmutations(
         # break it), whereas a backbone-only contact is fixed beta-sandwich
         # geometry that no side-chain substitution can change.
         w = WEIGHTS["structural"]
+        # Structure evidence exists only when the hints dict is non-empty.
+        # Everything below that reads measured contacts/burial is gated on it
+        # so the portable (no-structure) path stays byte-identical.
+        has_structure = bool(getattr(structure, "data", None))
         rel_sasa = structure.rel_sasa(pos)
+        rel_sasa_sc_val = structure.rel_sasa_sc(pos)
+        rel_exposure = (rel_sasa_sc_val if rel_sasa_sc_val is not None
+                        else rel_sasa)
+        swap_strained = _is_disruptive_swap_structured(
+            donor_aa, human_aa, rel_exposure,
+            structure.framework_nbr(pos))
+        assessment = _atom_contact_assessment(
+            structure, pos, donor_aa, human_aa, buried)
+        if assessment is not None:
+            functional_contact = assessment["functional"]
+        else:
+            functional_contact = (sc_contact is True) or (ag_contact is True)
         # Literature role annotations are heavily correlated with one another
         # (a vernier residue is usually also canonical/interface), so they
         # must not be accumulated as independent evidence: take the strongest
@@ -790,7 +1033,14 @@ def analyze_backmutations(
         burial_evidence = 0.0
         for f in features:
             if f == "cdr_contact":
-                measured_evidence.append(_contact_evidence_weight(sc_contact))
+                if assessment is not None:
+                    mw = assessment["cdr_weight"]
+                    if mw <= 0.0 and sc_contact is not True:
+                        mw = _contact_evidence_weight(False)
+                    if mw > 0.0:
+                        measured_evidence.append(mw)
+                else:
+                    measured_evidence.append(_contact_evidence_weight(sc_contact))
             elif f == "buried":
                 # Solvent burial is a separate axis. Keeping it out of the
                 # noisy-OR below prevents a buried position from being counted
@@ -803,9 +1053,32 @@ def analyze_backmutations(
                 literature_evidence.append(w[f] * loop_corr.canonical_factor)
             elif f in LITERATURE_FEATURES:
                 literature_evidence.append(w[f])
+            elif f == "antigen_contact":
+                if assessment is not None:
+                    if assessment["ag_weight"] > 0.0:
+                        measured_evidence.append(assessment["ag_weight"])
+                else:
+                    measured_evidence.append(w[f])
+            elif f == "vhvl_interface":
+                if assessment is not None:
+                    if assessment["partner_weight"] > 0.0:
+                        measured_evidence.append(assessment["partner_weight"])
+                else:
+                    measured_evidence.append(w.get("vhvl_contact", 0.70))
             elif f in w:
                 measured_evidence.append(w[f])
+        if assessment is not None and assessment["human_polar_penalty"]:
+            measured_evidence.append(CONTACT_QUALITY["human_polar_buried_weight"])
         lit_score = max(literature_evidence) if literature_evidence else 0.0
+        # Independence tightening: a literature role claim (vernier/canonical)
+        # and a weak shared-atom contact are usually two descriptions of the
+        # same proximity. When the measured contact is not functional, cap the
+        # literature contribution at the weak second-shell weight instead of
+        # letting the two correlated signals noisy-OR up to ~1.
+        if (assessment is not None and literature_evidence
+                and not functional_contact
+                and (cdr_contact or ag_contact or partner_sc)):
+            lit_score = min(lit_score, w["loop_shell"])
         measured_score = _noisy_or(measured_evidence)
         nonburial = _noisy_or([lit_score, measured_score])
 
@@ -816,10 +1089,17 @@ def analyze_backmutations(
         # exactly 1.0 without structure so the portable path is unchanged).
         # Burial is deliberately excluded from this multiplier: its whole
         # meaning is already "this position is not exposed".
-        functional_contact = (sc_contact is True) or (ag_contact is True)
+        exposure_demoted = False
         if not functional_contact:
-            nonburial = min(
-                1.0, nonburial * _structural_exposure_factor(rel_sasa, buried))
+            exposure_factor = _structural_exposure_factor(rel_exposure, buried)
+            nonburial = min(1.0, nonburial * exposure_factor)
+            # A factor below 1.0 means the exposure channel has ALREADY
+            # discounted this position for having no functional contact.  The
+            # conservativeness / conserved-position multipliers below encode
+            # the same "no functional contact" fact, so stacking them would
+            # count one observation twice (noisy-OR assumes independent
+            # evidence channels).
+            exposure_demoted = exposure_factor < 1.0
         structural = _noisy_or([nonburial, burial_evidence])
         # Structure mode: a literature-only claim with no direct measured
         # corroboration at this position is a weak prior, not a structural
@@ -829,6 +1109,35 @@ def analyze_backmutations(
                     and bool(structure.data))
         if lit_only:
             structural *= LITERATURE_ONLY_FACTOR
+
+        # Substitution conservativeness: a non-disruptive swap that keeps
+        # charge / H-bond class and changes volume little is structurally
+        # low-risk. Without a functional donor-specific contact it should not
+        # keep full structural weight (e.g. Ser<->Thr, Ile<->Val).
+        # Structure mode only: without a structure this is not a structural
+        # observation, and applying it would silently change the portable
+        # baseline. Skipped when the exposure channel already demoted.
+        strain_val = _volume_strain(donor_aa, human_aa)
+        conservative = _is_conservative_swap(donor_aa, human_aa, swap_strained)
+        if (has_structure and conservative and not functional_contact
+                and not exposure_demoted):
+            structural *= SWAP_CONSERVATIVENESS["conservative_factor"]
+
+        # Positional conservation as an evidence threshold: when the human
+        # germline is dominated by one residue at this position while the
+        # donor residue is rare, a back-mutation moves away from the conserved
+        # human residue. Without functional/donor-specific evidence this is
+        # discounted (it is not rewarded by the "functional conservation"
+        # annotation).
+        gtot = ref_total.get(gpos, 0.0)
+        pos_cons = (max(ref_freq.get(gpos, {}).values()) / gtot) if gtot > 0 else 0.0
+        _ct = CONSERVATION_THRESHOLDS
+        conserved_against = (
+            pos_cons >= _ct["position_constraint_min"]
+            and conservation_val <= _ct["donor_frequency_max"])
+        if (has_structure and conserved_against and not functional_contact
+                and not swap_strained and not exposure_demoted):
+            structural *= _ct["conserved_position_factor"]
 
         # pLDDT: continuous confidence weighting (not a hard threshold). The
         # structure evidence is scaled smoothly from 0.2 at pLDDT <= 50 to 1.0
@@ -870,7 +1179,7 @@ def analyze_backmutations(
         seq = donor.sequence
         human_state = seq[:ridx] + human_aa + seq[ridx + 1:]
         chem = (_liability_score(human_state) - _liability_score(seq)) \
-            * CHEMICAL_EXPOSURE_WEIGHT[_exposure_class(rel_sasa, buried)]
+            * CHEMICAL_EXPOSURE_WEIGHT[_exposure_class(rel_exposure, buried)]
 
         # ---- tier ----
         # Structure-aware assignment. When the local confidence is low the
@@ -879,12 +1188,10 @@ def analyze_backmutations(
         # (no-structure) ladder: low-pLDDT structure must neither demote
         # (gated below) nor promote. Volume/polarity strain is sequence-only
         # and always applies.
-        strain = _is_disruptive_swap_structured(
-            donor_aa, human_aa, structure.rel_sasa(pos),
-            structure.framework_nbr(pos))
+        strain = swap_strained
         tier = _assign_tier_with_structure(
             features, buried if plddt_ok else None, is_vhh, donor_aa, pos,
-            rel_sasa=structure.rel_sasa(pos) if plddt_ok else None,
+            rel_sasa=rel_exposure if plddt_ok else None,
             human_aa=human_aa,
             side_chain_contact=sc_contact if plddt_ok else None,
             cdr_contact=cdr_contact if plddt_ok else None,
@@ -926,11 +1233,14 @@ def analyze_backmutations(
         if structure.data and tier in ("T1", "T2"):
             sc_partners = structure.cdr_partners_sc(pos)
             partner_partners = structure.partner_contact_sc(chain_type, pos)
-            functional_contact = (
-                sc_contact is True or ag_contact is True
-                or bool(sc_partners)
-                or partner_partners is True
-            )
+            if assessment is not None:
+                functional_contact = assessment["functional"]
+            else:
+                functional_contact = (
+                    sc_contact is True or ag_contact is True
+                    or bool(sc_partners)
+                    or partner_partners is True
+                )
             strained = strain
             if plddt_ok and not functional_contact:
                 if buried is False and "interface_core" not in features:
@@ -1015,6 +1325,14 @@ def analyze_backmutations(
                                side_chain_contact=sc_contact, dev_risk_score=dev_risk_score)
         if loop_corr.notes:
             rationale.extend(loop_corr.notes)
+        if assessment is not None and assessment["notes"]:
+            rationale.extend(assessment["notes"])
+        if conserved_against:
+            rationale.append(
+                "conservation: human germline position is conserved "
+                f"({pos_cons:.0%} dominant residue) while the donor residue is "
+                f"rare ({conservation_val:.0%}); reversion moves away from the "
+                "conserved human residue")
         if rationale_note:
             rationale.append(rationale_note)
         if structural_demoted:
@@ -1089,6 +1407,7 @@ def analyze_backmutations(
             pos = indel.position
             donor_aa = indel.donor_aa
             # No germline counterpart — treat as "human_aa = missing"
+            human_aa = "-"
             features = ["fr_indel", "donor_specific"]
 
             buried = structure.buried(chain_type, pos) if structure else None
@@ -1178,13 +1497,16 @@ def _annotate_with_functional_conservation(
     donor,
     structure_data=None,
 ) -> BackMutationResult:
-    """P1: Annotate candidates with functional conservation scores.
-    
-    Adds functional conservation, evolutionary rate, and structural constraint
-    scores to each candidate's rationale.
+    """Annotate candidates with position-constraint / donor-frequency context.
+
+    Distinguishes the two conservation concepts (see conservation.py):
+      * position_constraint: how strongly the human germline conserves the
+        position (evidence threshold, not a reward);
+      * donor_frequency: fraction of the human germline carrying the donor
+        residue at this position (how germline-conservative the reversion is).
     """
     from .conservation import calculate_functional_conservation
-    
+
     for candidate in result.candidates:
         scores = calculate_functional_conservation(
             candidate.position,
@@ -1193,21 +1515,16 @@ def _annotate_with_functional_conservation(
             donor,
             structure_data,
         )
-        
-        # Store scores in candidate (add new fields if needed)
-        # For now, add to rationale
-        if scores["functional_conservation"] > 0.8:
-            candidate.rationale.append(
-                f"functional conservation: {scores['functional_conservation']:.2f} "
-                f"(germline: {scores['germline_conservation']:.2f}, "
-                f"evolution: {scores['evolutionary_rate']:.2f}, "
-                f"struct: {scores['structural_constraint']:.2f})"
-            )
-        elif scores["functional_conservation"] < 0.3:
-            candidate.rationale.append(
-                f"low functional conservation ({scores['functional_conservation']:.2f})"
-            )
-    
+        pc = scores["position_constraint"]
+        df = scores["donor_frequency"]
+        piece = (f"conservation: position constraint {pc:.2f}, "
+                 f"donor-residue frequency {df:.2f}")
+        if pc >= 0.8 and df <= 0.2:
+            piece += " (reversion moves away from the conserved human residue)"
+        elif df >= 0.6:
+            piece += " (reversion is germline-conservative)"
+        candidate.rationale.append(piece)
+
     return result
 
 

@@ -93,6 +93,74 @@ It is then made **structure-adaptive** (per antibody) in four ways:
    its weight is scaled by the modelled confidence of the loop it supports
    (mean pLDDT: 1.0 at >= 80, 0.60 at <= 50).
 
+Additional structure-mode refinements (atom-level necessity, conservativeness,
+independence tightening):
+
+1. **Atom-level contact quality** (`config.CONTACT_QUALITY`,
+   `chem_atoms.py`, `structure.compute_hints` `sidechain_atom_contacts`).
+   Instead of a residue-level boolean, a side-chain contact is graded by
+   whether it is made by a **donor-specific** chemical atom or only by an atom
+   the human residue also has (Ser `OG` ≡ Thr `OG1` ≡ Tyr `OH`; Asp/Glu
+   carboxylate; Asn/Gln amide). Donor-specific contacts use weight 0.85;
+   contacts through shared atoms use at most 0.40 (side-chain side) / 0.30
+   (backbone side), scaled by continuous contact distance (full strength at
+   ≤ 3.0 Å, zero at 4.5 Å) and by the number of distinct partners (a single
+   partner is down-weighted). A position is **functional** (may suppress
+   exposure demotion) only when the contact weight ≥
+   `CONTACT_QUALITY["functional_min_weight"]` (0.45). A single weak contact
+   through a shared hydroxyl/carbonyl therefore no longer counts as a
+   functional CDR anchor. The reverse-direction signal is also measured: a
+   **human-specific polar atom sitting buried** (e.g. an extra hydroxyl in the
+   core) contributes `human_polar_buried_weight` (0.45) as evidence to revert.
+   When legacy hints lack the per-atom profile the previous boolean weights are
+   used unchanged.
+2. **Substitution conservativeness** (`config.SWAP_CONSERVATIVENESS`). A
+   non-disruptive swap (same charge / H-bond donor-acceptor class, volume
+   change ≤ 30 Å³) without a functional contact is scaled by
+   `conservative_factor` (0.65); disruptive or donor-specific swaps keep 1.0.
+3. **Independence tightening.** When an atom-level profile shows the measured
+   contact is not functional, the correlated literature role
+   (`vernier`/`canonical`) is capped at the weak `loop_shell` weight (0.35)
+   instead of noisy-OR accumulating with the measured contact toward ~1.
+4. **Side-chain burial** (`config.SIDECHAIN_BURIAL`). The `buried` call prefers
+   side-chain-atom SASA / the NACCESS Ala-X-Ala maximum *side-chain* SASA
+   (`rel_sasa_sc`) over whole-residue relSASA, because the backbone can make a
+   β-strand residue look exposed while its side chain is buried. Normalising by
+   the side-chain reference keeps the 0.20 cut-off at the conventional 20 %
+   side-chain RSA, instead of compressing every value by the whole-residue
+   reference and biasing the call by residue size. A 0.15-0.25 dead band is
+   treated as unknown. Multi-model consensus averages `rel_sasa_sc` and votes
+   the per-model `buried` call by the same 60% majority as the other structure
+   signals (and merges the atom-level contact profile by vote / median
+   distance).
+5. **Positional conservation threshold** (`config.CONSERVATION_THRESHOLDS`).
+   When the human germline position is dominated by one residue
+   (`position_constraint` ≥ 0.80) while the donor residue is rare
+   (`donor_frequency` ≤ 0.20), a reversion moves away from the conserved human
+   residue; without functional/donor-specific evidence the structural score is
+   scaled by 0.80. `conservation.py` now separates **position constraint**
+   (positional conservation; evidence threshold) from **donor-residue
+   frequency** (how germline-conservative the reversion is) and builds
+   `structural_constraint` from burial only — pLDDT is a confidence score, not
+   a constraint, and is no longer used there.
+
+**Contact floor and the `V2c` variant.** The minimal contact-preserving set
+(`minimal_reversion_set`, set-cover over framework↔CDR contact pairs) is derived
+from contact geometry and is therefore independent of the tier ladder. The
+universe counts only contacts made by **donor-specific side-chain atoms** (atoms
+whose chemical role the human residue lacks); a contact made solely by shared
+atoms is unchanged by the swap and cannot justify a reversion. After the
+structure-mode demotion was introduced, a position could be demoted to T3 while
+the set-cover still required it, so `V2` (all T1+T2) silently dropped it —
+e.g. `H30` on a donor structure. The ladder now **floors every set-cover
+position at T2** (`minimal.apply_contact_floor`, recorded as a chain warning and
+in the candidate rationale), which makes `V2 ⊇ Vmin` a property of the tiers
+rather than a post-hoc patch. Promotion also lifts `structural_score` to the T2
+band and re-blends `composite`, so a floored T2 position no longer carries a
+T3-level structural score in the JSON/CSV. If a future rule demotes a set-cover
+position again, the pipeline additionally emits `V2c` = `V2` ∪ contact-preserving
+set and warns instead of silently shipping an incomplete molecule.
+
 Contact measurements exclude **same-chain i±1 residues**: adjacent backbone
 atoms are covalently close (< 4.5 A) by construction and are not functional
 CDR/framework/loop contacts. This applies to `cdr_contact*`,

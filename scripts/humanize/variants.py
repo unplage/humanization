@@ -31,6 +31,33 @@ class Variant:
         return self.graft.sequence
 
 
+def ensure_contact_cover(variants, chain_type: str, minrev, build) -> list:
+    """[B] Guarantee that some recommended variant covers the minimal set.
+
+    ``V2`` is defined as "all T1+T2", while the minimal contact-preserving set
+    (``Vmin``) is chosen from contact geometry.  The contact floor keeps them in
+    sync, but a future rule could separate them again: in that case append
+    ``V2c`` = ``V2`` + missing positions instead of shipping a molecule that
+    drops a contact the set-cover analysis called necessary.
+
+    ``build(positions, name, description)`` constructs the Variant; returns the
+    list of positions that had to be added (empty when V2 already covers them).
+    """
+    if minrev is None or not minrev.positions:
+        return []
+    v2 = next((v for v in variants if v.name == f"{chain_type}_V2"), None)
+    if v2 is None:
+        return []
+    missing = [p for p in minrev.positions if p not in v2.backmutations]
+    if not missing:
+        return []
+    positions = list(v2.backmutations) + missing
+    desc = ("V2 + contact-preserving set ("
+            f"{minrev.covered_contacts}/{minrev.total_contacts} contacts kept)")
+    variants.append(build(positions, f"{chain_type}_V2c", desc))
+    return missing
+
+
 def assemble_variants(
     donor: NumberedChain,
     v_gene: GermlineGene,

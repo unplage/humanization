@@ -35,6 +35,16 @@ class MPNNConfig:
     num_seqs: int = 32
     batch_size: int = 8
     chains_to_design: str = ""   # empty/auto -> adapter picks the sole chain
+    # Sampling temperature. 0.1 (ProteinMPNN's usual default) is almost greedy:
+    # at a liability site the model re-predicts the wild-type residue, so the
+    # risk motif survives and every design is filtered out. 0.2-0.3 is enough
+    # to explore substitutions while staying close to the native sequence.
+    temperature: float = 0.1
+    # Structure to design on. Empty -> the pipeline's donor structure.
+    # Step 4 detects liabilities on the grafted (V2) sequence, so this should
+    # normally point at a V0/V2 model, otherwise MPNN re-samples donor residues
+    # at positions whose liability only appears after humanization.
+    structure: Optional[str] = None
     outdir: str = "mpnn"
 
 
@@ -83,6 +93,7 @@ def run_mpnn(cfg: MPNNConfig, pdb_path: str, chain: NumberedChain,
         "--batch_size", str(cfg.batch_size),
         "--chains_to_design", cfg.chains_to_design,
         "--fixed_residues", fixed,
+        "--sampling-temp", str(cfg.temperature),
         "--seed", "0",
         "--suppress_print", "1",
     ]
@@ -327,10 +338,13 @@ def run_developability_optimization(
         # Build fixed positions, excluding ONLY optimizable high-risk positions
         from .schemespec import get_spec
         spec = get_spec(numbering)
-        fixed = set()
-        for r in chain.residues:
-            if r.region in ("CDR1", "CDR2", "CDR3"):
-                fixed.add(r.index + 1)
+        # Fix EVERY residue except the optimizable high-risk positions: the
+        # rest of the chain is the (already humanized) graft and must not drift
+        # under MPNN.  Fixing only CDRs/interfaces/vernier used to leave the
+        # whole framework free; MPNN then proposed a non-human framework, the
+        # humanness/motif filter dropped every design, and Step 4 always
+        # reported "0 optimized designs".
+        fixed = {r.index + 1 for r in chain.residues}
         ctype = chain.chain_type
         for r in chain.residues:
             num = int("".join(c for c in r.pos if c.isdigit()))
@@ -357,6 +371,7 @@ def run_developability_optimization(
             "--batch_size", str(cfg.batch_size),
             "--chains_to_design", chains_to_design or cfg.chains_to_design,
             "--fixed_residues", fixed_str,
+            "--sampling-temp", str(cfg.temperature),
             "--seed", "0",
             "--suppress_print", "1",
         ]
@@ -380,16 +395,35 @@ def run_developability_optimization(
                 if len(seq) == len(chain.sequence):
                     designs.append(seq)
         
-        # Filter designs that eliminate risk motifs
-        from .config import HIGH_RISK_MOTIFS
+        # Accept a design when it clears the liabilities this step set out to
+        # fix, without planting a new one next door.  Scanning the WHOLE chain
+        # for "any high-risk motif" never passes: the oxidation entry is the
+        # single-residue pattern [MW], and every antibody carries Met/Trp in
+        # its CDRs (which Step 4 deliberately skips anyway).  That is why this
+        # step used to report "0 optimized designs" even when MPNN produced a
+        # perfectly good substitution.
+        from .config import detect_high_risk_positions
+        targets = {(r.seq_pos, r.motif_name) for r in optimizable}
+        wt_seq = getattr(chain, "sequence", None) or "".join(r.aa for r in chain.residues)
+        wt_risks = {(d["seq_pos"], d["motif_name"])
+                    for d in detect_high_risk_positions(wt_seq)}
         optimized = []
         for seq in designs:
-            has_risk = False
-            for name, info in HIGH_RISK_MOTIFS.items():
-                if re.search(info["pattern"], seq):
-                    has_risk = True
-                    break
-            if not has_risk:
+            found = {(d["seq_pos"], d["motif_name"])
+                     for d in detect_high_risk_positions(seq)}
+            still_bad = [k for k in targets if k in found]
+            # only motifs that are NEW relative to the wild type count as
+            # collateral damage (the [MW] oxidation entry matches every Met/Trp
+            # that was already there)
+            near_new = [k for k in found - wt_risks
+                        if any(abs(k[0] - p) <= 2 for p, _ in targets)]
+            # Partial progress counts: MPNN samples one position at a time, so
+            # a design that clears one liability while another site stays native
+            # is still a usable single-point fix (the report lists the design,
+            # the remaining motif stays visible in the risk table). Requiring
+            # every liability to clear in one draw is why this step used to
+            # report "0 optimized designs".
+            if len(still_bad) < len(targets) and not near_new:
                 optimized.append({r.pos: aa for r, aa in zip(chain.residues, seq)})
         
         result.optimized_designs = optimized[:10]  # Keep top 10

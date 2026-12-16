@@ -51,6 +51,27 @@ python3 tests/backtest.py           # 4D5→trastuzumab, A4.6.1→bevacizumab, V
 python3 tests/backtest_scale.py     # HumAb25: 25 approved mouse antibodies
 ```
 
+## Structure-mode backtest/calibration reference
+
+Structure-mode backtests and calibrations use the Boltz-2 prediction of the
+public 4D5 Fab (`data/examples/mouse_4d5_fab.fasta`), not a proprietary or
+locally sourced structure:
+
+- PDB: `data/reference/4d5_fab_boltz2.pdb` (tracked; pLDDT in B-factor)
+- confidence: `data/reference/4d5_fab_boltz2_confidence.json`
+- regenerate from the public FASTA with a local UniRef30 MSA (no MSA server):
+
+  ```bash
+  export BOLTZ_LOCAL_MSA_DB=<af2db-root>      # contains uniref30/*_hhm.ffdata
+  export BOLTZ_HHBLITS=<path-to-hhblits>
+  conda run -n boltz python tools/boltz/boltz_predict.py \
+    --input data/examples/mouse_4d5_fab.fasta --output outputs/boltz_4d5_uniref30 \
+    --msa-mode local-db --msa-db-root "$BOLTZ_LOCAL_MSA_DB" \
+    --msa-sources uniref30 --hhblits-bin "$BOLTZ_HHBLITS" --timeout 1800
+  ```
+
+- pass it to the pipeline as `--donor-structure data/reference/4d5_fab_boltz2.pdb --donor-structure-plddt`.
+
 ## Standard workflow (四步走) — always follow for humanization requests
 
 1. **Step 1 — germline 策略对比**: use the `compare` command to evaluate all 9 strategies in a single pass (lightweight, no full pipeline run):

@@ -640,12 +640,23 @@ def _process_chain(
 
     # ---- minimal-reversion & precision design ----
     from .minimal import (
+        apply_contact_floor,
         build_paratope_variant,
         cvi_homology,
         matrix_alternatives,
         minimal_reversion_set,
     )
     minrev = minimal_reversion_set(donor, backmut, structure=hints)
+    # [C] The minimal contact-preserving set is chosen from contact geometry,
+    # not from the tier ladder, so a structure-mode demotion can push one of
+    # its positions to T3 while the set still lists it.  Floor them at T2 so
+    # that the production variant (V2 = T1+T2) keeps every contact the
+    # set-cover analysis called necessary.
+    floored = apply_contact_floor(backmut, minrev)
+    if floored:
+        chain.warnings.append(
+            f"[{chain.name}] contact floor: {', '.join(floored)} raised to T2 "
+            "because the minimal contact set requires them")
     sdr_graft = None
     if config.antigen_seq:
         sdr_graft = build_paratope_variant(
@@ -699,6 +710,27 @@ def _process_chain(
             graft=g_min,
             backmutations=minrev.positions,
         ))
+    # [B] V2c = V2 + the contact-preserving set, emitted only when the ladder
+    # still misses something (after the [C] contact floor this should not
+    # happen; it is the defence-in-depth path for future rules).
+    if minrev.positions:
+        from .variants import Variant, ensure_contact_cover
+        from .graft import graft_variant
+
+        def _build_v2c(positions, name, desc):
+            return Variant(
+                name=name, description=desc,
+                graft=graft_variant(
+                    donor, v_gene, j_gene, config.cdr_scheme, positions,
+                    is_vhh=is_vhh, fr_indels=backmut.fr_indels,
+                    numbering=config.numbering),
+                backmutations=positions)
+
+        missing = ensure_contact_cover(variants, ctype, minrev, _build_v2c)
+        if missing:
+            chain.warnings.append(
+                f"[{chain.name}] V2 misses the contact-preserving set; "
+                f"emitted V2c with {', '.join(missing)}")
     if sdr_graft is not None:
         from .variants import Variant
         variants.append(Variant(
@@ -757,9 +789,55 @@ def _process_chain(
             risks = enrich_risks_with_structure(risks, donor, hints)
             
             if config.mpnn.mode != "off":
-                # MPNN enabled - run optimization with structural classification
+                # MPNN enabled - run optimization with structural classification.
+                # The liabilities above were detected on the V2 sequence, so the
+                # design structure must be a V2 model too (and the chain object
+                # must be the V2 numbered chain, so positions line up).
+                mpnn_pdb = config.mpnn.structure or (structure_path or "")
+                mpnn_chain = donor
+                if (config.mpnn.structure and v2_variant.graft
+                        and v2_variant.graft.numbered):
+                    mpnn_chain = v2_variant.graft.numbered
+                    # Guard against a stale model: if the supplied structure is
+                    # not the current V2 (e.g. predicted before a back-mutation
+                    # was added), Step 4 would silently design the wrong chain
+                    # and the report would list V2<->model differences as if
+                    # MPNN had introduced them.
+                    try:
+                        from .structure import load_model as _load_model
+                        _m = _load_model(config.mpnn.structure)
+                        _3to1 = {
+                            "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D",
+                            "CYS": "C", "GLN": "Q", "GLU": "E", "GLY": "G",
+                            "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K",
+                            "MET": "M", "PHE": "F", "PRO": "P", "SER": "S",
+                            "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+                        }
+                        _chains = {}
+                        if _m is not None:
+                            for _a in _m.atoms:
+                                if _a.name == "CA":
+                                    _chains.setdefault(_a.chain, []).append(
+                                        _3to1.get(_a.resname.upper(), "X"))
+                        _want = v2_sequence
+                        _cand = None
+                        for _seq in _chains.values():
+                            _hit = sum(1 for _x, _y in zip(_seq, _want) if _x == _y)
+                            if _cand is None or _hit > _cand[0]:
+                                _cand = (_hit, _seq)
+                        if _cand is not None and "".join(_cand[1]) != _want:
+                            _mm = [i + 1 for i, (_x, _y)
+                                   in enumerate(zip(_cand[1], _want)) if _x != _y]
+                            chain.warnings.append(
+                                f"[{chain.name}] --mpnn-structure differs from the "
+                                f"V2 graft at {len(_mm)} position(s) "
+                                f"({', '.join(map(str, _mm[:8]))}"
+                                f"{'...' if len(_mm) > 8 else ''}); Step-4 designs "
+                                "are sampled on that structure")
+                    except Exception:  # noqa: BLE001 - a warning must not fail the run
+                        pass
                 dev_opt_result = run_developability_optimization(
-                    config.mpnn, structure_path or "", donor, risks,
+                    config.mpnn, mpnn_pdb, mpnn_chain, risks,
                     structure_hints=hints,  # Pass Step 3 structure data
                     is_vhh=is_vhh, top_germlines=top,
                     numbering=config.numbering,

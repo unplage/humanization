@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from .backmut import StructureHints
+from .config import SIDECHAIN_BURIAL
 
 AA_ATOMS = {
     "A": 5, "R": 11, "N": 8, "D": 8, "C": 6, "Q": 9, "E": 9, "G": 4, "H": 10,
@@ -396,6 +397,21 @@ REF_SASA = {
     "THR": 172.0, "TRP": 285.0, "TYR": 263.0, "VAL": 174.0,
 }
 
+# Reference maximum side-chain SASA (A^2), side chain *excluding* CA, from the
+# NACCESS Ala-X-Ala extended-tripeptide values shipped with FreeSASA
+# (classifier_naccess.c; Hubbard & Thornton, NACCESS 1993).  These are the
+# side-chain counterparts of REF_SASA and must not be used for whole-residue
+# normalisation: REF_SASA already includes the backbone, so dividing a
+# side-chain-only area by it compresses every value toward zero and biases the
+# buried/exposed call by residue size.  Gly has no side chain beyond CA.
+SIDECHAIN_REF_SASA = {
+    "ALA": 63.94, "ARG": 196.61, "ASN": 102.94, "ASP": 98.72,
+    "CYS": 92.33, "GLU": 130.37, "GLN": 136.52, "GLY": 0.0,
+    "HIS": 143.99, "ILE": 133.94, "LEU": 138.90, "LYS": 158.49,
+    "MET": 152.00, "PHE": 161.27, "PRO": 108.76, "SER": 73.18,
+    "THR": 97.55, "TRP": 206.59, "TYR": 174.10, "VAL": 110.23,
+}
+
 # Bondi van der Waals radii (A) for the elements found in proteins.
 VDW_RADIUS = {
     "C": 1.70, "N": 1.55, "O": 1.52, "S": 1.80, "P": 1.80,
@@ -527,6 +543,122 @@ def _shrake_rupley_buriedness(
             continue
         rel = abs_sasa / REF_SASA[rname]
         out[pos] = (rel < 0.20, rel)
+    return out
+
+
+def _shrake_rupley_atom_areas(
+    atoms: List[Tuple[str, int, str, Tuple[float, float, float], float]],
+    n_points: int = 64,
+) -> List[float]:
+    """Per-atom SASA for a list of ``(chain, resseq, name, xyz, radius)``.
+
+    ``radius`` already includes the probe radius.  A small brute-force path is
+    used for short lists (isolated residues) and a spatial hash otherwise.
+    """
+    n = len(atoms)
+    if n == 0:
+        return []
+    sphere = _fibonacci_sphere(n_points)
+    if n <= 48:
+        nb_data: List[List[Tuple[float, float, float, float]]] = []
+        for i, (_, _, _, (xi, yi, zi), ri) in enumerate(atoms):
+            near = []
+            for j, (_, _, _, (xj, yj, zj), rj) in enumerate(atoms):
+                if j == i:
+                    continue
+                if (xi - xj) ** 2 + (yi - yj) ** 2 + (zi - zj) ** 2 < (ri + rj) ** 2:
+                    near.append((xj, yj, zj, rj * rj))
+            nb_data.append(near)
+    else:
+        cell = 2.0 * max(a[4] for a in atoms)
+        grid: Dict[Tuple[int, int, int], List[int]] = {}
+        for idx, (_, _, _, xyz, _) in enumerate(atoms):
+            grid.setdefault((int(xyz[0] // cell), int(xyz[1] // cell),
+                             int(xyz[2] // cell)), []).append(idx)
+        nb_data = []
+        for i, (_, _, _, (xi, yi, zi), ri) in enumerate(atoms):
+            cx, cy, cz = int(xi // cell), int(yi // cell), int(zi // cell)
+            near = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for j in grid.get((cx + dx, cy + dy, cz + dz), ()):
+                            if j == i:
+                                continue
+                            _, _, _, (xj, yj, zj), rj = atoms[j]
+                            if (xi - xj) ** 2 + (yi - yj) ** 2 + (zi - zj) ** 2 < (ri + rj) ** 2:
+                                near.append((xj, yj, zj, rj * rj))
+            nb_data.append(near)
+
+    areas = [0.0] * n
+    for i, (_, _, _, (xi, yi, zi), ri) in enumerate(atoms):
+        nb = nb_data[i]
+        if not nb:
+            areas[i] = 4.0 * math.pi * ri * ri
+            continue
+        acc = 0
+        for (ux, uy, uz) in sphere:
+            px, py, pz = xi + ux * ri, yi + uy * ri, zi + uz * ri
+            exposed = True
+            for (xj, yj, zj, rj2) in nb:
+                if (px - xj) ** 2 + (py - yj) ** 2 + (pz - zj) ** 2 < rj2:
+                    exposed = False
+                    break
+            if exposed:
+                acc += 1
+        areas[i] = 4.0 * math.pi * ri * ri * (acc / n_points)
+    return areas
+
+
+def _sidechain_relative_exposure(
+    model: PDBModel,
+    chain_label: str,
+    resseq_to_pos: Dict[int, str],
+    n_points: int = 64,
+) -> Dict[str, float]:
+    """Side-chain-only relative solvent exposure, per residue position.
+
+    ``rel_sasa`` (whole-residue SASA / Tien max) is dominated by the backbone
+    for extended beta-strand framework residues, which can make an exposed
+    backbone hide a buried side chain.  Side-chain accessibility is the
+    quantity that matters for a side-chain swap, so this reports the sum of
+    the side-chain atoms' SASA divided by the NACCESS Ala-X-Ala maximum
+    *side-chain* SASA (:data:`SIDECHAIN_REF_SASA`), not by the whole-residue
+    reference.  Using the whole-residue reference here would put the values on
+    a compressed scale and make burial depend on residue size.
+    """
+    heavy = model.heavy_atoms()
+    if not heavy:
+        return {}
+    full: List[Tuple[str, int, str, Tuple[float, float, float], float]] = []
+    by_res: Dict[Tuple[str, int], List[int]] = {}
+    for idx, ((ch, resseq), name, xyz) in enumerate(heavy):
+        r = VDW_RADIUS.get(_element_of(name), 1.70) + PROBE_RADIUS
+        full.append((ch, resseq, name, xyz, r))
+        by_res.setdefault((ch, resseq), []).append(idx)
+    areas = _shrake_rupley_atom_areas(full, n_points)
+    backbone = {"N", "CA", "C", "O"}
+    res_name: Dict[Tuple[str, int], str] = {}
+    for a in model.atoms:
+        res_name.setdefault((a.chain, a.resseq), a.resname.upper())
+
+    accessible: Dict[int, float] = {}
+    for (ch, resseq), idxs in by_res.items():
+        if ch != chain_label:
+            continue
+        sc_idx = [i for i in idxs if full[i][2] not in backbone]
+        if not sc_idx:
+            continue
+        accessible[resseq] = sum(areas[i] for i in sc_idx)
+
+    out: Dict[str, float] = {}
+    for resseq, pos in resseq_to_pos.items():
+        a = accessible.get(resseq)
+        rname = res_name.get((chain_label, resseq))
+        ref = SIDECHAIN_REF_SASA.get(rname or "")
+        if a is None or not ref:
+            continue
+        out[pos] = round(max(0.0, min(1.0, a / ref)), 4)
     return out
 
 
@@ -752,20 +884,40 @@ def compute_hints(
     # reference so relSASA is directly comparable across the two paths.
     sasa_data, sasa_method = _compute_buriedness(
         model, chain_label, resseq_to_pos, pdb_path)
+    # Side-chain-only relative exposure: the quantity that governs whether a
+    # side-chain swap perturbs packing.  Preferred over whole-residue relSASA
+    # for the buried classification when available.
+    rel_sasa_sc = _sidechain_relative_exposure(model, chain_label, resseq_to_pos)
 
     # Build buried dict with a hysteresis confidence band.
     buried: Dict[str, Optional[bool]] = {}
     rel_sasa: Dict[str, float] = {}
+    sb = SIDECHAIN_BURIAL
     for pos, (is_buried, sasa_val) in sasa_data.items():
         rel_sasa[pos] = sasa_val
-        # relSASA 0.15-0.25 is within the numerical uncertainty of both SASA
-        # engines and of what a side-chain swap can actually change. Such a
-        # position is marked UNKNOWN (None): it must neither demote (exposed
-        # rule) nor promote (buried rule) a back-mutation.
-        if 0.15 <= sasa_val <= 0.25:
+        # Prefer side-chain exposure for the burial call: whole-residue SASA
+        # can label a beta-strand residue exposed because of its backbone.
+        sc_val = rel_sasa_sc.get(pos)
+        if sc_val is not None:
+            if sb["deadband_low"] <= sc_val <= sb["deadband_high"]:
+                buried[pos] = None
+            else:
+                buried[pos] = sc_val < sb["buried_below"]
+        elif 0.15 <= sasa_val <= 0.25:
+            # relSASA 0.15-0.25 is within the numerical uncertainty of both
+            # SASA engines and of what a side-chain swap can actually change.
             buried[pos] = None
         else:
             buried[pos] = is_buried
+    # A position that only had a side-chain SASA entry still needs a buried
+    # call (normally rel_sasa_sc keys are a subset of rel_sasa keys).
+    for pos, sc_val in rel_sasa_sc.items():
+        if pos in buried:
+            continue
+        if sb["deadband_low"] <= sc_val <= sb["deadband_high"]:
+            buried[pos] = None
+        else:
+            buried[pos] = sc_val < sb["buried_below"]
 
     # Residue order per chain, used to exclude immediate sequence neighbours.
     # Covalent i±1 proximity (<4.5 A is normal for adjacent CA/backbone atoms)
@@ -794,6 +946,7 @@ def compute_hints(
     partner_contact: Dict[str, bool] = {}
     partner_contact_sc: Dict[str, bool] = {}
     framework_nbr: Dict[str, int] = {}
+    sidechain_atom_contacts: Dict[str, Dict[str, dict]] = {}
     for (ch, resseq), atoms in by_res.items():
         if ch != chain_label:
             continue
@@ -863,6 +1016,84 @@ def compute_hints(
                        for (_n1, a1) in sidechain for (_n2, a2) in osc):
                     nbr += 1
             framework_nbr[pos] = nbr
+        # Atom-level side-chain contact profile. Records, per side-chain atom,
+        # which CDR/antigen/partner atoms it approaches and how many
+        # framework side chains pack against it. This lets back-mutation
+        # scoring ask whether the atoms the donor adds relative to the human
+        # residue actually do functional work (see chem_atoms.py), instead of
+        # treating any side-chain contact as equivalent.
+        if sidechain:
+            prof: Dict[str, dict] = {}
+            cdr_prof: Dict[str, dict] = {}
+            for (n1, a1) in sidechain:
+                best = None
+                best_sc = None
+                partners_atom = set()
+                for (r2, n2, a2) in cdr_atoms:
+                    ppos = resseq_to_pos.get(r2[1])
+                    if not ppos:
+                        continue
+                    if _adjacent(ch, resseq, r2[0], r2[1]):
+                        continue
+                    dd = _dist(a1, a2)
+                    if dd < 4.5:
+                        partners_atom.add(ppos)
+                        if best is None or dd < best:
+                            best = dd
+                        if n2 not in {"N", "CA", "C", "O"}:
+                            if best_sc is None or dd < best_sc:
+                                best_sc = dd
+                if best is not None:
+                    cdr_prof[n1] = {
+                        "d": round(best, 2),
+                        "d_sc": (round(best_sc, 2) if best_sc is not None else None),
+                        "n": len(partners_atom),
+                        "partners": sorted(partners_atom),
+                    }
+            if cdr_prof:
+                prof["cdr"] = cdr_prof
+            if ag_atoms:
+                ag_prof: Dict[str, float] = {}
+                for (n1, a1) in sidechain:
+                    md = None
+                    for (_r2, _n2, a2) in ag_atoms:
+                        dd = _dist(a1, a2)
+                        if md is None or dd < md:
+                            md = dd
+                    if md is not None and md < 4.5:
+                        ag_prof[n1] = round(md, 2)
+                if ag_prof:
+                    prof["antigen"] = ag_prof
+            if partner_atoms:
+                pa_prof: Dict[str, float] = {}
+                for (n1, a1) in sidechain:
+                    md = None
+                    for (_r2, _n2, a2) in partner_atoms:
+                        dd = _dist(a1, a2)
+                        if md is None or dd < md:
+                            md = dd
+                    if md is not None and md < 4.5:
+                        pa_prof[n1] = round(md, 2)
+                if pa_prof:
+                    prof["partner"] = pa_prof
+            packing_prof: Dict[str, int] = {}
+            for (n1, a1) in sidechain:
+                cnt = 0
+                for (och, ores), oatoms in by_res.items():
+                    if och != chain_label or ores == resseq or ores in cdr_resseqs:
+                        continue
+                    if _adjacent(chain_label, resseq, och, ores):
+                        continue
+                    osc = [(n2, a2) for (n2, a2) in oatoms
+                           if n2 not in {"N", "CA", "C", "O"}]
+                    if any(_dist(a1, a2) < 4.5 for (_n2, a2) in osc):
+                        cnt += 1
+                if cnt:
+                    packing_prof[n1] = cnt
+            if packing_prof:
+                prof["packing"] = packing_prof
+            if prof:
+                sidechain_atom_contacts[pos] = prof
         # per-loop distance / contact profile (skip the loop's own residues)
         if loop_atoms:
             ld: Dict[str, float] = {}
@@ -933,6 +1164,12 @@ def compute_hints(
         for pos in list(ag_contact.keys()):
             if pos not in literature_positions:
                 del ag_contact[pos]
+        for pos in list(sidechain_atom_contacts.keys()):
+            if pos not in literature_positions:
+                del sidechain_atom_contacts[pos]
+        for pos in list(rel_sasa_sc.keys()):
+            if pos not in literature_positions:
+                del rel_sasa_sc[pos]
         for pos in list(loop_min_dist.keys()):
             if pos not in literature_positions:
                 del loop_min_dist[pos]
@@ -950,8 +1187,10 @@ def compute_hints(
         "partner_contact": partner_contact,
         "partner_contact_sc": partner_contact_sc,
         "framework_nbr": framework_nbr,
+        "sidechain_atom_contacts": sidechain_atom_contacts,
         "plddt": plddt_by_pos,
         "rel_sasa": rel_sasa,
+        "rel_sasa_sc": rel_sasa_sc,
         "sasa_method": sasa_method,
         "disulfide": disulfide,
         "loop_min_dist": loop_min_dist,
@@ -1028,6 +1267,8 @@ def compute_multi_model_consensus(
     partner_votes: Dict[str, List[bool]] = {}
     partner_sc_votes: Dict[str, List[bool]] = {}
     framework_nbr_vals: Dict[str, List[int]] = {}
+    sasa_sc_vals: Dict[str, List[float]] = {}
+    atom_contact_vals: Dict[tuple, List] = {}
     n_models = 0
 
     for pdb_path in pdb_paths:
@@ -1067,6 +1308,12 @@ def compute_multi_model_consensus(
             partner_sc_votes.setdefault(pos, []).append(bool(v))
         for pos, v in (hints.data.get("framework_nbr") or {}).items():
             framework_nbr_vals.setdefault(pos, []).append(int(v))
+        for pos, v in (hints.data.get("rel_sasa_sc") or {}).items():
+            sasa_sc_vals.setdefault(pos, []).append(float(v))
+        for pos, prof in (hints.data.get("sidechain_atom_contacts") or {}).items():
+            for channel, amap in prof.items():
+                for atom, val in amap.items():
+                    atom_contact_vals.setdefault((pos, channel, atom), []).append(val)
         for pos, per_loop in (hints.data.get("loop_min_dist") or {}).items():
             for loop, d in per_loop.items():
                 loop_dist_vals.setdefault(pos, {}).setdefault(loop, []).append(d)
@@ -1150,6 +1397,37 @@ def compute_multi_model_consensus(
     consensus_framework_nbr = {
         pos: int(statistics.median(vs)) for pos, vs in framework_nbr_vals.items()
     }
+    avg_sasa_sc = {p: sum(v) / len(v) for p, v in sasa_sc_vals.items() if v}
+    consensus_atom_contacts: Dict[str, Dict[str, dict]] = {}
+    for (pos, channel, atom), vals in atom_contact_vals.items():
+        if len(vals) < thr:
+            continue
+        if channel == "cdr":
+            ds = [float(v["d"]) for v in vals if isinstance(v, dict) and "d" in v]
+            if not ds:
+                continue
+            dscs = [float(v["d_sc"]) for v in vals
+                    if isinstance(v, dict) and v.get("d_sc") is not None]
+            ns = [int(v.get("n", 1)) for v in vals if isinstance(v, dict)]
+            partner_counts: Dict[str, int] = {}
+            for v in vals:
+                if not isinstance(v, dict):
+                    continue
+                for p in v.get("partners") or []:
+                    partner_counts[p] = partner_counts.get(p, 0) + 1
+            consensus_atom_contacts.setdefault(pos, {}).setdefault(channel, {})[atom] = {
+                "d": round(statistics.median(ds), 2),
+                "d_sc": (round(statistics.median(dscs), 2) if dscs else None),
+                "n": int(statistics.median(ns)) if ns else 1,
+                "partners": sorted(p for p, cnt in partner_counts.items()
+                                  if cnt >= thr),
+            }
+        elif channel in ("antigen", "partner"):
+            consensus_atom_contacts.setdefault(pos, {}).setdefault(channel, {})[atom] = round(
+                float(statistics.median(vals)), 2)
+        elif channel == "packing":
+            consensus_atom_contacts.setdefault(pos, {}).setdefault(channel, {})[atom] = int(
+                statistics.median(vals))
     consensus_disulfide: Dict[str, str] = {}
     for pos, ps in disulfide_votes.items():
         # Every entry here is a string: a partner position, or "" for an
@@ -1199,8 +1477,10 @@ def compute_multi_model_consensus(
         "partner_contact": consensus_partner,
         "partner_contact_sc": consensus_partner_sc,
         "framework_nbr": consensus_framework_nbr,
+        "sidechain_atom_contacts": consensus_atom_contacts,
         "plddt": avg_plddt,
         "rel_sasa": avg_sasa,
+        "rel_sasa_sc": avg_sasa_sc,
         "sasa_method": "freesasa+shrake-rupley",
         "disulfide": consensus_disulfide,
         "loop_min_dist": consensus_loop_dist,
