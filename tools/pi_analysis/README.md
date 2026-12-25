@@ -1,8 +1,8 @@
 # Structure-aware pI / Fv Charge Analysis
 
 `pi_analyzer.py` estimates the isoelectric point (pI), net charge, charge
-asymmetry, charge patches and developability risks of an antibody **Fv** or
-**VHH**. It uses a PDB/mmCIF structure when available and falls back to a
+asymmetry, charge patches, hydrophobic patches and developability risks of an
+antibody **Fv** or **VHH**. It uses a PDB/mmCIF structure when available and falls back to a
 sequence-only calculation when no structure exists.
 
 The structure path reuses the TAP/ANARCI/FreeSASA annotations in
@@ -223,7 +223,8 @@ python3 tools/pi_analysis/pi_analyzer.py --vh <VHH_SEQ>
 ```
 
 Sequence mode reports pI, capped pI, net charge and per-chain charge. It does
-not report TAP, SASA, charge patches or structure-aware pKa shifts.
+not report TAP, SASA, charge patches, hydrophobic patches or structure-aware
+pKa shifts.
 
 ### What sequence mode can and cannot tell you
 
@@ -240,7 +241,8 @@ is exactly the second part that moves the pI: a buried carboxylate gains
 | `Ltot` (CDR length) | yes | exact from IMGT numbering |
 | TAP `PSH` / `PPC` / `PNC` / `SFvCSP` | **no** | defined on solvent-exposed charges and 3D distances |
 | structure-aware pI (burial / salt bridge / H-bond shifts) | **no** | needs the microenvironment |
-| 3D charge patches and the mutation candidates from them | **no** | patches are 3D clusters of exposed residues |
+| 3D charge patches and the mutation candidates from them | **no** | patches are 3D clusters of exposed charged residues |
+| 3D hydrophobic patches and the mutation candidates from them | **no** | patches are 3D clusters of exposed hydrophobic residues |
 | VH/VL interface, antigen contacts | **no** | needs the 3D complex |
 
 Measured on the 4D5 Fab (same terminus model, all five pKa sets), the
@@ -351,8 +353,13 @@ python3 tools/pi_analysis/pi_analyzer.py --fasta inputs/antibody.fasta --all-for
 | `--sasa {auto,psa,freesasa}` | `auto` | Surface engine |
 | `--psa-binary PATH` | - | JOY `psa` executable |
 | `--tap-thresholds {2024,2019,exscientia,legacy}` | `2024` | TAP flag bands |
-| `--patch-calibration FILE` | - | JSON file with local patch risk bands (replaces the documented defaults) |
+| `--patch-calibration FILE` | - | JSON file with local patch risk bands; a complete metadata-bearing `hydrophobic` block (bands + graph/score metadata) is required to classify hydrophobic patches |
 | `--patch-cutoff A` | `8.0` | 3D proximity cutoff of the charge-patch graph |
+| `--hydrophobic-exposure-cutoff PCT` | `20.0` | Minimum rSASA (%) for hydrophobic-patch nodes |
+| `--hydrophobic-cutoff A` | `6.0` | 3D proximity cutoff of the hydrophobic-patch graph |
+| `--hydrophobic-min-residues N` | `3` | Minimum residues in a reported hydrophobic patch |
+| `--hydrophobic-scale {tap_kd,kd_raw}` | `tap_kd` | Hydrophobicity scale (`tap_kd`: TAP normalised Kyte-Doolittle [1, 2]; `kd_raw`: raw Kyte-Doolittle, where W/Y are not hydrophobic nodes) |
+| `--hydrophobic-risk {calibrated,prior,none}` | `calibrated` | Hydrophobic risk labels: `calibrated` only when a hydrophobic calibration block is supplied; `prior` explicitly enables the documented uncalibrated prior; `none` gives descriptive output only |
 | `--propka-inactive-threshold PKA` | `20.0` | PROPKA pKa at or above which a group is non-ionizable |
 | `--provenance {auto,predicted,experimental}` | `auto` | How to read the B-factor column (auto: header, then file content) |
 | `--max-patches N` | `12` | Patches shown in text/Markdown; 0 = all |
@@ -371,13 +378,17 @@ python3 tools/pi_analysis/pi_analyzer.py --fasta inputs/antibody.fasta --all-for
 | `<stem>_pi.md` | Markdown report |
 | `<stem>_pi.csv` | One-row summary |
 | `<stem>_pi_patches.csv` | One row per charge patch |
+| `<stem>_pi_hydrophobic_patches.csv` | One row per hydrophobic patch |
 
 Batch runs also write `combined_pi_results.json`. It carries the same
 contract as a single report - `analysis_type`, `unavailable_metrics`,
 `structure_model`, `termini_mode`, `chains`, `charge_curve`,
-`patch_calibration` and the full `patches` list - so a consumer of the
-batch summary can tell which pKa model produced a number and whether a
-metric was computed at all. (An omitted field reads like a clean flag.)
+`patch_calibration`, `hydrophobic_patch_parameters`, the full `patches` list,
+the `hydrophobic_patches` list and `hydrophobic_sensitivity` - so a consumer
+of the batch summary can tell which pKa model produced a number, which
+hydrophobic thresholds/scale/risk mode were used, how sensitive the patch
+geometry is to one-at-a-time parameter changes, and whether a metric was
+computed at all. (An omitted field reads like a clean flag.)
 
 The JSON contains:
 
@@ -403,7 +414,28 @@ The JSON contains:
   mutation candidates with sequence-level what-if `delta_pI_estimate` /
   `delta_charge_formulation_estimate` (patch IDs are unique across the pH
   values);
-- `patch_calibration`: the risk bands actually applied and where they came from;
+- `hydrophobic_patches`: 3D hydrophobic patches with residue rows, raw and
+  size-normalised scores (`score`, `score_per_pair`, `score_per_residue`,
+  `n_residues`, `n_pairs`), `mean_hydrophobicity`,
+  `residue_sasa_sum_estimate` (sum of residue SASA estimates, not a contiguous
+  patch area), `score_ordered_pair_sum` (derived `2*score` diagnostic;
+  deliberately **not** named `score_tap` and **not** TAP `PSH`), risk provenance
+  (`risk`, `risk_source`, `risk_calibrated`, `risk_basis`) and mutation
+  candidates (`preferred_substitutions`,
+  `rejected_preferred_substitutions`, `charged_substitution_options`,
+  `delta_definition`, `delta_hydrophobicity_weight_by_substitution`,
+  `delta_hydrophobicity_weight_estimate`, `new_ptm_motifs_by_substitution`);
+- `hydrophobic_patch_parameters`: thresholds, node-selection convention, scale,
+  effective risk mode/source/calibrated flag, `risk_score_metric`, score
+  definition and explanatory notes actually used for the hydrophobic graph;
+- `hydrophobic_sensitivity`: one-at-a-time descriptive parameter sweep
+  (`exposure_cutoff_rel_sasa_pct`, `clustering_cutoff_a`, `min_residues`,
+  `scale`) reporting patch count, residue count, max score and max
+  score-per-residue; baseline row included;
+- `patch_calibration`: the risk bands actually applied and where they came from
+  (including the `hydrophobic` block, `hydrophobic_bands_supplied`,
+  `hydrophobic_calibrated`, `hydrophobic_metadata`, charge `cdr_factor` and
+  separate `hydrophobic_cdr_factor`);
 - `ionizable_residues`: structure-aware pKa, exposure, salt bridge distance,
   H-bond distance, disulfide and shift reason;
 - `recommendations` and `warnings`.
@@ -492,11 +524,138 @@ can replace the bands with `--patch-calibration FILE`:
 }
 ```
 
-The bands actually used are reported in the JSON output under
-`patch_calibration`.
+The top-level `cdr_factor` is applied to **charge patches only**; hydrophobic
+patch calibration has its own independent `cdr_factor` inside the
+`hydrophobic` block. The bands actually used are reported in the JSON output
+under `patch_calibration`.
 
 Each patch reports its residues, CDR/framework composition, VH/VL interface
 flag and candidate substitutions.
+
+### Hydrophobic patches
+
+The tool builds a separate 3D hydrophobic-patch table with its own graph
+settings (not the charge-patch defaults):
+
+- exposed hydrophobic nodes (`A/V/I/L/M/F/W/Y`) with rSASA >= **20 %**
+  by default (`--hydrophobic-exposure-cutoff`; the charge graph uses 7.5 %);
+  `tap_kd` uses the conventional TAP hydrophobic class with normalised
+  Kyte-Doolittle weights, while `kd_raw` additionally requires a strictly
+  positive raw weight (so W/Y are not nodes under `kd_raw`);
+- clustered by 3D proximity <= **6 A** (`--hydrophobic-cutoff`; the charge
+  graph uses 8 A), with at least **3** residues per reported patch
+  (`--hydrophobic-min-residues`); single- and double-residue clusters are
+  dropped rather than called patches;
+- each residue carries an immutable hydrophobicity weight from the selected
+  scale (`tap_kd` default: TAP normalised Kyte-Doolittle; `kd_raw`: raw
+  Kyte-Doolittle); the lookup uses the residue name directly and never the
+  TAP salt-bridge-annotated hydrophobicity field;
+- `score` is the unordered pair sum `sum h_i*h_j/r^2` over pairs present in
+  the same cutoff graph that formed the cluster. `score_ordered_pair_sum` is
+  a derived `2*score` diagnostic for that local cluster; it is **not** the TAP
+  `PSH` metric (PSH uses all surface residues in the CDR vicinity, ordered
+  pairs, a 7.5 A graph and a different weighting scope);
+- size-normalised descriptors are always reported: `score_per_pair`,
+  `score_per_residue`, `n_pairs`, `n_residues`, `mean_hydrophobicity`, and
+  `residue_sasa_sum_estimate` (A^2, estimated as `sum(rSASA/100 * Tien max
+  SASA)`; a sum over residue SASA estimates, not a contiguous side-chain-only
+  patch area). `mean_hydrophobicity` is the mean over selected hydrophobic
+  nodes only, not a whole-patch polarity measure.
+
+**Risk labels are off unless a valid basis is supplied.** The hydrophobic
+bands are not interchangeable with the electrostatic bands or with TAP `PSH`
+thresholds. In the default `--hydrophobic-risk calibrated` mode, the tool
+reports `risk = "unclassified"`, `risk_source = "uncalibrated"` and
+`risk_calibrated = false` unless `--patch-calibration` contains a complete
+`hydrophobic` block.
+
+A complete hydrophobic calibration block must contain the bands, the exact
+graph/score metadata they were calibrated for, and provenance:
+
+```json
+{
+  "positive": {"elevated": 0.5, "high": 2.0},
+  "negative": {"elevated": 0.6, "high": 2.5},
+  "cdr_factor": 1.25,
+  "hydrophobic": {
+    "elevated": 0.8,
+    "high": 3.0,
+    "scale": "tap_kd",
+    "exposure_cutoff_rel_sasa_pct": 20.0,
+    "clustering_cutoff_a": 6.0,
+    "min_residues": 3,
+    "score_metric": "score_per_residue",
+    "score_definition": "unordered_pair_sum_h_i_h_j_over_r2",
+    "cdr_factor": 1.1,
+    "source": "local validation",
+    "n_samples": 12
+  }
+}
+```
+
+Rules enforced by the loader:
+
+- `elevated` and `high` are required positive numbers with `high > elevated`;
+- `scale` must match `--hydrophobic-scale`; `exposure_cutoff_rel_sasa_pct`,
+  `clustering_cutoff_a`, `min_residues` and `score_metric` must match the
+  current run parameters, otherwise the run raises `ValueError`;
+- `score_metric` is one of `score`, `score_per_pair`, `score_per_residue`;
+  the selected metric is what gets compared with the bands and is reported as
+  `risk_score_metric`;
+- `score_definition` must be exactly
+  `"unordered_pair_sum_h_i_h_j_over_r2"`;
+- `cdr_factor` must be > 0, `source` non-empty, `n_samples` an integer >= 1;
+- unknown keys at the top level or inside `hydrophobic` are rejected rather
+  than silently ignored;
+- the top-level `cdr_factor` applies to **charge** patches only; the
+  `hydrophobic.cdr_factor` applies to hydrophobic patches. They are independent
+  even when both are present.
+
+Supplying a valid block sets `hydrophobic_calibrated = true` and labels become
+`low/elevated/high` with `risk_source = "calibrated"`. The top-level
+`hydrophobic_patch_parameters.risk_calibrated` is the **effective** status for
+the run (true only when mode is `calibrated` and a valid block was loaded);
+`risk_calibrated_in_file` records whether the file itself carried a valid
+hydrophobic block. For sensitivity analyses, `--hydrophobic-risk prior`
+explicitly opts into the documented, uncalibrated `0.50/2.00` prior
+(`risk_source = "prior"`, `risk_calibrated = false`) and is accepted **only**
+for the default `tap_kd` graph (`exposure 20 %`, `cutoff 6 A`,
+`min_residues 3`); any other graph parameters raise `ValueError`.
+`--hydrophobic-risk none` force-disables labels. Risk-band recommendations
+are only generated for calibrated patches or an explicit `prior` opt-in.
+
+The JSON also carries `hydrophobic_sensitivity`, a one-at-a-time descriptive
+sweep around the selected parameters (exposure +/- 10 percentage points,
+cutoff +/- 1 A, min_residues +/- 1, and the alternate scale), always computed
+with risk labels disabled. It reports patch count, total residues, maximum
+score and maximum score-per-residue per perturbation so users can see whether
+a qualitative conclusion depends on one threshold choice.
+
+First/last residues and framework-proximal positions are handled as for
+charge patches; candidates exclude CDR, FR4, IMGT anchors, VHH hallmarks and
+termini. Interface candidates are flagged high risk. Preferred substitutions
+are neutral polar residues whose intrinsic hydrophobicity weight is
+**strictly lower** than the wild-type on the selected scale; every candidate
+carries `delta_hydrophobicity_weight_by_substitution`,
+`delta_hydrophobicity_weight_estimate` (`h(mutant) - h(wild-type)`) and
+`delta_definition` clarifying that this is an intrinsic weight difference,
+**not** a patch-score change or ddG. Swaps that increase hydrophobicity (for
+example `W/Y -> S/T` on the TAP normalised scale) are reported in
+`rejected_preferred_substitutions` instead of being recommended. Sequence
+context is scanned for PTM motifs (N-glycan `N[^P][ST]`, deamidation
+`NG/NS/NH/ND`, isomerisation `DG/DS/DT/DH`, acid hydrolysis `DD`); new motifs
+created by a substitution are reported in `new_ptm_motifs_by_substitution`
+(and per-effect `new_ptm_motifs`). This motif check is sequence-pattern-only
+and ignores structural exposure, so it is a warning rather than a validated
+liability score. Charged alternatives (`D/E/K/R`) are listed separately
+because turning a hydrophobic patch into a charge patch can trade one
+developability liability for another.
+
+This complements the global TAP `PSH` score: `PSH` summarises the whole CDR
+vicinity as one number, whereas the patch table localises exposed
+hydrophobic clusters and proposes residue-level design hypotheses. Because
+hydrophobicity does not depend on pH, the hydrophobic patches are reported
+once (not repeated at formulation and physiological pH).
 
 ## Engineering recommendations
 
@@ -518,6 +677,14 @@ flag and candidate substitutions.
 - **Negative patch**: prefer framework D/E -> Q/N/S/T/A.
 - **Mixed patch**: only act when one sign dominates (`|total charge| > 0.5`);
   otherwise the patch is approximately balanced.
+- **Hydrophobic patch**: prefer a framework polar swap whose
+  `delta_hydrophobicity_weight_estimate` is negative on the selected scale
+  (for W/Y this means N/Q, not S/T); avoid substitutions that add a
+  `new_ptm_motifs` warning; charged alternatives (`D/E/K/R`) are reported
+  separately, because turning a hydrophobic patch into a charge patch can
+  trade one developability liability for another. Without a matching
+  calibration block, treat the score and geometry descriptors as descriptive
+  rather than as a calibrated risk class.
 - Never mutate CDR residues, anchors, VHH hallmark positions (IMGT 42/49/50/52;
   Kabat 37/44/45/47) or FR4. The IMGT anchors (26/39, 55/66, 104/118) are
   **excluded** from the candidate list, not merely flagged: they are the

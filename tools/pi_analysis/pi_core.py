@@ -251,7 +251,51 @@ DEBYE_KAPPA_COEFF = 0.3291      # 1/A at 298 K for I in mol/L
 # experimental data instead of relying on a generic prior.
 PATCH_RISK_POS = {"elevated": 0.50, "high": 2.00}
 PATCH_RISK_NEG = {"elevated": 0.60, "high": 2.50}
+# Hydrophobic prior bands are deliberately NOT applied unless the user
+# supplies a hydrophobic calibration block or explicitly opts into the prior
+# (--hydrophobic-risk prior).  They are kept as a documented prior only.
+PATCH_RISK_HYDRO = {"elevated": 0.50, "high": 2.00}
 PATCH_CDR_FACTOR = 1.25
+
+# Hydrophobic-patch definitions.  The residue set and Kyte-Doolittle weights
+# follow the TAP convention already used for PSH: the eight canonical
+# hydrophobic/aromatic residues AVILMFWY with Kyte-Doolittle hydropathy
+# rescaled to [1, 2] (tap_core.NORMALISED_HYDROPHOBICITY).  The local patch
+# score is the unordered pair sum of h_i*h_j/r^2 over the exposed cluster,
+# analogous to the local fractional-charge score of the electrostatic patches.
+#
+# Defaults for the separate hydrophobic graph are stricter than the charge
+# graph because hydrophobic residues are much more abundant on a typical Fv
+# surface and an 8 A / 7.5 % graph readily percolates across the whole Fv.
+HYDROPHOBIC_SURFACE_REL_SASA = 20.0   # %, deliberately above 7.5 % charge cutoff
+HYDROPHOBIC_PATCH_CUTOFF = 6.0        # A, separate from the 8 A charge graph
+HYDROPHOBIC_MIN_RESIDUES = 3          # single-residue clusters are not patches
+HYDROPHOBIC_RESIDUES = frozenset("AVILMFWY")
+HYDROPHOBIC_TO_POLAR = ("S", "T", "N", "Q")
+HYDROPHOBIC_TO_CHARGED = ("D", "E", "K", "R")
+AA1_HYDROPHOBICITY = {
+    one: float(tap_core.NORMALISED_HYDROPHOBICITY.get(
+        three, tap_core.NORMALISED_HYDROPHOBICITY["GLY"]))
+    for three, one in tap_core.AA3TO1.items()
+}
+# Raw Kyte-Doolittle (1982) hydropathy, used only when the caller explicitly
+# selects --hydrophobic-scale kd_raw.  Under this scale residues with a
+# non-positive weight (W, Y) are not treated as hydrophobic nodes.
+KD_RAW_HYDROPHOBICITY = {
+    "A": 1.8, "R": -4.5, "N": -3.5, "D": -3.5, "C": 2.5,
+    "Q": -3.5, "E": -3.5, "G": -0.4, "H": -3.2, "I": 4.5,
+    "L": 3.8, "K": -3.9, "M": 1.9, "F": 2.8, "P": -1.6,
+    "S": -0.8, "T": -0.7, "W": -0.9, "Y": -1.3, "V": 4.2,
+}
+HYDROPHOBIC_SCALES = ("tap_kd", "kd_raw")
+HYDROPHOBIC_RISK_MODES = ("calibrated", "prior", "none")
+HYDROPHOBIC_SCORE_DEFINITION = "unordered_pair_sum_h_i_h_j_over_r2"
+HYDROPHOBIC_SCORE_METRICS = ("score", "score_per_pair", "score_per_residue")
+HYDROPHOBIC_CALIBRATION_REQUIRED = (
+    "scale", "exposure_cutoff_rel_sasa_pct", "clustering_cutoff_a",
+    "min_residues", "score_metric", "score_definition", "cdr_factor",
+    "source", "n_samples",
+)
 
 # Structure quality.
 PLDDT_WARN = 70.0           # AF3-style pLDDT stored in the B-factor column
@@ -371,6 +415,11 @@ STRUCTURE_REQUIRED_METRICS: Tuple[Tuple[str, str, str], ...] = (
     ("patches",
      "3D charge patches and the mutation candidates derived from them",
      "patches are 3D proximity clusters of exposed charged residues"),
+    ("hydrophobic_patches",
+     "3D hydrophobic patches and the mutation candidates derived from them",
+     "patches are 3D proximity clusters of exposed hydrophobic residues; "
+     "only the whole-vicinity PSH score is sequence-independent, not the "
+     "patch composition"),
     ("ionizable_residues",
      "Per-residue microenvironment table",
      "per-residue exposure, salt-bridge and hydrogen-bond assignments are "
@@ -477,6 +526,37 @@ class Patch:
     in_cdr_vicinity: bool = False
     chains: List[str] = field(default_factory=list)
     risk: str = "low"
+
+    @property
+    def labels(self) -> List[str]:
+        return [str(r["label"]) for r in self.residues]
+
+
+@dataclass
+class HydrophobicPatch:
+    """A 3D cluster of exposed hydrophobic residues."""
+    patch_id: int
+    residues: List[Dict[str, object]] = field(default_factory=list)
+    score: float = 0.0            # local unordered hydrophobic contact score
+    score_ordered_pair_sum: float = 0.0  # 2*score; NOT TAP PSH
+    score_per_pair: float = 0.0
+    score_per_residue: float = 0.0
+    hydrophobicity_sum: float = 0.0
+    mean_hydrophobicity: float = 0.0
+    residue_sasa_sum_estimate: float = 0.0  # A^2, sum of residue rSASA maxima
+    n_residues: int = 0
+    n_pairs: int = 0
+    scale: str = "tap_kd"
+    risk_basis: str = ""
+    risk_source: str = "uncalibrated"
+    risk_calibrated: bool = False
+    terminal_residues: List[str] = field(default_factory=list)
+    n_cdr: int = 0
+    n_framework: int = 0
+    n_anchor: int = 0
+    in_cdr_vicinity: bool = False
+    chains: List[str] = field(default_factory=list)
+    risk: str = "unclassified"
 
     @property
     def labels(self) -> List[str]:
@@ -1812,40 +1892,115 @@ def run_propka(
 
 @dataclass
 class PatchCalibration:
-    """Risk bands for the local electrostatic patch score.
+    """Risk bands for local electrostatic and hydrophobic patch scores.
 
-    The default bands are a *prior*, not a validated threshold set: the
-    local score is an unordered fractional-charge sum and the published TAP
-    PPC/PNC bands are ordered integer-charge sums over the whole CDR
-    vicinity, so the two scales are not interchangeable.  A site with its own
-    experimental data can therefore supply a calibration file that replaces
-    the bands (see ``load_patch_calibration``).
+    Electrostatic bands are a documented prior and may be overridden by the
+    ``positive`` / ``negative`` blocks.  Hydrophobic bands are only treated as
+    calibrated when a complete ``hydrophobic`` block is supplied with both
+    bands and provenance/parameter metadata (see ``load_patch_calibration``).
+    ``cdr_factor`` applies only to charge patches; hydrophobic patches use the
+    separate ``hydro_cdr_factor``.
     """
 
     pos: Dict[str, float] = field(
         default_factory=lambda: dict(PATCH_RISK_POS))
     neg: Dict[str, float] = field(
         default_factory=lambda: dict(PATCH_RISK_NEG))
+    hydro: Dict[str, float] = field(
+        default_factory=lambda: dict(PATCH_RISK_HYDRO))
+    hydro_bands_supplied: bool = False
+    hydro_calibrated: bool = False
+    hydro_metric: str = "score"
+    hydro_metadata: Dict[str, object] = field(default_factory=dict)
     cdr_factor: float = PATCH_CDR_FACTOR
+    hydro_cdr_factor: float = PATCH_CDR_FACTOR
     source: str = "default"
 
     def bands_for(self, sign: str) -> Dict[str, float]:
+        if sign == "hydrophobic":
+            return self.hydro
         return self.pos if sign == "positive" else self.neg
 
 
-def load_patch_calibration(path: Optional[str]) -> PatchCalibration:
-    """Load patch risk bands from a JSON calibration file.
+def _calibration_band_block(block: object, key: str) -> Dict[str, float]:
+    if not isinstance(block, dict):
+        raise ValueError(
+            "Patch calibration {!r} must be a JSON object".format(key))
+    allowed = {"elevated", "high"}
+    unknown = sorted(set(block) - allowed)
+    if unknown:
+        raise ValueError(
+            "Patch calibration {!r} has unknown keys: {}".format(
+                key, ", ".join(unknown)))
+    missing = [b for b in ("elevated", "high") if b not in block]
+    if missing:
+        raise ValueError(
+            "Patch calibration {!r} must supply both 'elevated' and 'high' "
+            "(missing: {})".format(key, ", ".join(missing)))
+    out: Dict[str, float] = {}
+    for band in ("elevated", "high"):
+        value = block[band]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                "Patch calibration {!r}.{} must be a number".format(key, band))
+        value = float(value)
+        if value <= 0.0:
+            raise ValueError(
+                "Patch calibration {!r}.{} must be > 0".format(key, band))
+        out[band] = value
+    if out["high"] <= out["elevated"]:
+        raise ValueError(
+            "Patch calibration {!r}: 'high' ({}) must be greater than "
+            "'elevated' ({})".format(key, out["high"], out["elevated"]))
+    return out
 
-    Expected schema (all keys optional)::
+
+def _calibration_number(value: object, label: str, *, minimum: float = 0.0,
+                        integer: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Patch calibration {} must be a number".format(label))
+    if integer:
+        if int(value) != value:
+            raise ValueError(
+                "Patch calibration {} must be an integer".format(label))
+        value = int(value)
+        if value < minimum:
+            raise ValueError(
+                "Patch calibration {} must be >= {}".format(label, minimum))
+        return float(value)
+    value = float(value)
+    if value < minimum:
+        raise ValueError(
+            "Patch calibration {} must be >= {}".format(label, minimum))
+    return value
+
+
+def load_patch_calibration(path: Optional[str]) -> PatchCalibration:
+    """Load patch risk bands from a strict JSON calibration file.
+
+    Expected schema::
 
         {
           "positive": {"elevated": 0.5, "high": 2.0},
           "negative": {"elevated": 0.6, "high": 2.5},
-          "cdr_factor": 1.25
+          "cdr_factor": 1.25,
+          "hydrophobic": {
+            "elevated": 0.8, "high": 3.0, "cdr_factor": 1.25,
+            "scale": "tap_kd",
+            "exposure_cutoff_rel_sasa_pct": 20.0,
+            "clustering_cutoff_a": 6.0,
+            "min_residues": 3,
+            "score_metric": "score_per_residue",
+            "score_definition": "unordered_pair_sum_h_i_h_j_over_r2",
+            "source": "local calibration cohort",
+            "n_samples": 40
+          }
         }
 
-    A missing file is not an error: the documented default bands are used
-    and the source is reported as "default".
+    Top-level ``cdr_factor`` applies to charge patches only.  A hydrophobic
+    block must contain both bands plus complete provenance and parameter
+    metadata before it is accepted as calibrated; all fields in the block are
+    required.  Unknown keys are rejected rather than silently ignored.
     """
     if not path:
         return PatchCalibration()
@@ -1855,26 +2010,137 @@ def load_patch_calibration(path: Optional[str]) -> PatchCalibration:
         raise ValueError(
             "Patch calibration file must contain a JSON object, got {}".format(
                 type(data).__name__))
+    allowed = {"positive", "negative", "hydrophobic", "cdr_factor"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ValueError(
+            "Patch calibration file has unknown top-level keys: {}".format(
+                ", ".join(unknown)))
     cal = PatchCalibration(source=os.path.abspath(path))
-    for key, target in (("positive", cal.pos), ("negative", cal.neg)):
-        block = data.get(key)
-        if isinstance(block, dict):
-            for band in ("elevated", "high"):
-                if band in block:
-                    target[band] = float(block[band])
+    if "positive" in data:
+        cal.pos = _calibration_band_block(data["positive"], "positive")
+    if "negative" in data:
+        cal.neg = _calibration_band_block(data["negative"], "negative")
     if "cdr_factor" in data:
-        cal.cdr_factor = float(data["cdr_factor"])
-    for band in ("elevated", "high"):
-        for target in (cal.pos, cal.neg):
-            if target["high"] < target["elevated"]:
-                raise ValueError(
-                    "Patch calibration for {}: 'high' ({}) must not be below "
-                    "'elevated' ({})".format(
-                        "positive" if target is cal.pos else "negative",
-                        target["high"], target["elevated"]))
-    if cal.cdr_factor <= 0:
-        raise ValueError("Patch calibration 'cdr_factor' must be positive")
+        cal.cdr_factor = _calibration_number(
+            data["cdr_factor"], "'cdr_factor'", minimum=1e-12)
+    hydro_block = data.get("hydrophobic")
+    if hydro_block is not None:
+        if not isinstance(hydro_block, dict):
+            raise ValueError(
+                "Patch calibration 'hydrophobic' must be a JSON object")
+        allowed_hydro = {"elevated", "high"} | set(
+            HYDROPHOBIC_CALIBRATION_REQUIRED)
+        unknown = sorted(set(hydro_block) - allowed_hydro)
+        if unknown:
+            raise ValueError(
+                "Patch calibration 'hydrophobic' has unknown keys: {}".format(
+                    ", ".join(unknown)))
+        bands = _calibration_band_block(
+            {k: hydro_block.get(k) for k in ("elevated", "high")},
+            "hydrophobic")
+        missing = [k for k in HYDROPHOBIC_CALIBRATION_REQUIRED
+                   if k not in hydro_block]
+        if missing:
+            raise ValueError(
+                "Patch calibration 'hydrophobic' is missing required "
+                "metadata: {}".format(", ".join(missing)))
+        scale = hydro_block["scale"]
+        if not isinstance(scale, str) or scale not in HYDROPHOBIC_SCALES:
+            raise ValueError(
+                "Hydrophobic calibration 'scale' must be one of {}".format(
+                    ", ".join(HYDROPHOBIC_SCALES)))
+        exp_cut = _calibration_number(
+            hydro_block["exposure_cutoff_rel_sasa_pct"],
+            "'hydrophobic.exposure_cutoff_rel_sasa_pct'")
+        if not (0.0 < exp_cut <= 100.0):
+            raise ValueError(
+                "Hydrophobic calibration exposure cutoff must be in (0, 100] %")
+        cut = _calibration_number(
+            hydro_block["clustering_cutoff_a"],
+            "'hydrophobic.clustering_cutoff_a'")
+        if cut <= 0.0:
+            raise ValueError(
+                "Hydrophobic calibration clustering cutoff must be > 0")
+        min_res = int(_calibration_number(
+            hydro_block["min_residues"], "'hydrophobic.min_residues'",
+            minimum=1.0, integer=True))
+        metric = hydro_block["score_metric"]
+        if not isinstance(metric, str) or metric not in HYDROPHOBIC_SCORE_METRICS:
+            raise ValueError(
+                "Hydrophobic calibration 'score_metric' must be one of "
+                "{}".format(", ".join(HYDROPHOBIC_SCORE_METRICS)))
+        definition = hydro_block["score_definition"]
+        if definition != HYDROPHOBIC_SCORE_DEFINITION:
+            raise ValueError(
+                "Hydrophobic calibration 'score_definition' must be {!r}".format(
+                    HYDROPHOBIC_SCORE_DEFINITION))
+        hcdr = _calibration_number(
+            hydro_block["cdr_factor"], "'hydrophobic.cdr_factor'",
+            minimum=1e-12)
+        source = hydro_block["source"]
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError(
+                "Hydrophobic calibration 'source' must be a non-empty string")
+        n_samples = int(_calibration_number(
+            hydro_block["n_samples"], "'hydrophobic.n_samples'",
+            minimum=1.0, integer=True))
+        cal.hydro = bands
+        cal.hydro_bands_supplied = True
+        cal.hydro_calibrated = True
+        cal.hydro_metric = metric
+        cal.hydro_cdr_factor = hcdr
+        cal.hydro_metadata = {
+            "scale": scale,
+            "exposure_cutoff_rel_sasa_pct": exp_cut,
+            "clustering_cutoff_a": cut,
+            "min_residues": min_res,
+            "score_metric": metric,
+            "score_definition": definition,
+            "cdr_factor": hcdr,
+            "source": source.strip(),
+            "n_samples": n_samples,
+        }
+    if cal.cdr_factor <= 0.0 or cal.hydro_cdr_factor <= 0.0:
+        raise ValueError("Patch calibration cdr factors must be positive")
     return cal
+
+
+def _validate_hydrophobic_calibration_compatibility(
+    calibration: PatchCalibration,
+    *,
+    exposure_cutoff: float,
+    cutoff: float,
+    min_residues: int,
+    scale: str,
+) -> None:
+    """Reject calibrated bands fitted with different graph parameters."""
+    if not calibration.hydro_calibrated:
+        return
+    meta = calibration.hydro_metadata
+    mismatches: List[str] = []
+    if meta.get("scale") != scale:
+        mismatches.append(
+            "scale (calibration={!r}, run={!r})".format(
+                meta.get("scale"), scale))
+    if abs(float(meta.get("exposure_cutoff_rel_sasa_pct", -1.0))
+           - float(exposure_cutoff)) > 1e-9:
+        mismatches.append(
+            "exposure_cutoff_rel_sasa_pct (calibration={}, run={})".format(
+                meta.get("exposure_cutoff_rel_sasa_pct"), exposure_cutoff))
+    if abs(float(meta.get("clustering_cutoff_a", -1.0))
+           - float(cutoff)) > 1e-9:
+        mismatches.append(
+            "clustering_cutoff_a (calibration={}, run={})".format(
+                meta.get("clustering_cutoff_a"), cutoff))
+    if int(meta.get("min_residues", -1)) != int(min_residues):
+        mismatches.append(
+            "min_residues (calibration={}, run={})".format(
+                meta.get("min_residues"), min_residues))
+    if mismatches:
+        raise ValueError(
+            "Hydrophobic calibration parameters do not match the current run: "
+            + "; ".join(mismatches))
 
 
 def _patch_risk(score: float, sign: str, in_cdr: bool,
@@ -2074,6 +2340,346 @@ def cluster_patches(
     return patches
 
 
+def _validate_hydrophobic_scale(scale: str) -> str:
+    if scale not in HYDROPHOBIC_SCALES:
+        raise ValueError(
+            "--hydrophobic-scale must be one of {}".format(
+                ", ".join(HYDROPHOBIC_SCALES)))
+    return scale
+
+
+def _aa1_hydrophobicity(aa: str, scale: str = "tap_kd") -> float:
+    """Hydrophobicity weight for a one-letter amino acid on a named scale."""
+    _validate_hydrophobic_scale(scale)
+    if scale == "kd_raw":
+        return float(KD_RAW_HYDROPHOBICITY.get(aa, 0.0))
+    return float(AA1_HYDROPHOBICITY.get(aa, AA1_HYDROPHOBICITY["G"]))
+
+
+def _residue_hydrophobicity(res: "tap_core.Residue",
+                            scale: str = "tap_kd") -> float:
+    """Look up hydrophobicity from the residue name, never TAP-annotated state.
+
+    ``tap_core.annotate_residues`` rewrites ``res.hydrophobicity`` for
+    salt-bridge partners; this module deliberately uses the immutable
+    per-residue scale table so extending the hydrophobic residue set cannot
+    accidentally pick up a TAP salt-bridge override.
+    """
+    return _aa1_hydrophobicity(res.aa, scale)
+
+
+def _hydrophobic_patch_risk(
+    score: float,
+    in_cdr: bool,
+    calibration: Optional[PatchCalibration] = None,
+    risk_mode: str = "calibrated",
+    scale: str = "tap_kd",
+    score_per_pair: Optional[float] = None,
+    score_per_residue: Optional[float] = None,
+) -> Tuple[str, str, str]:
+    """Classify a local hydrophobic patch only with an explicit, matching basis.
+
+    Returns ``(risk, basis, source)``.  Default mode ``calibrated`` requires
+    a complete, metadata-bearing ``hydrophobic`` block in
+    ``--patch-calibration``; otherwise the patch is descriptive-only
+    (``risk = "unclassified"``).  ``prior`` explicitly applies the documented,
+    uncalibrated 0.50/2.00 prior and is restricted to the default ``tap_kd``
+    score; ``none`` disables classification.
+    """
+    if risk_mode not in HYDROPHOBIC_RISK_MODES:
+        raise ValueError(
+            "hydrophobic risk mode must be one of {}".format(
+                ", ".join(HYDROPHOBIC_RISK_MODES)))
+    _validate_hydrophobic_scale(scale)
+    cal = calibration or PatchCalibration()
+    if risk_mode == "none":
+        return ("unclassified",
+                "descriptive only: hydrophobic risk bands disabled "
+                "(--hydrophobic-risk none)", "disabled")
+    if risk_mode == "calibrated":
+        if not cal.hydro_calibrated:
+            return ("unclassified",
+                    "descriptive only: no complete hydrophobic calibration "
+                    "block was supplied; score and geometry metrics only",
+                    "uncalibrated")
+        bands = dict(cal.hydro)
+        source = "calibrated"
+        metric = cal.hydro_metric
+        cdr_factor = cal.hydro_cdr_factor
+    else:  # explicit prior
+        if scale != "tap_kd":
+            raise ValueError(
+                "--hydrophobic-risk prior is defined only for the tap_kd "
+                "scale; use a calibrated block for kd_raw")
+        bands = dict(PATCH_RISK_HYDRO)
+        source = "prior"
+        metric = "score"
+        cdr_factor = PATCH_CDR_FACTOR
+    if metric == "score":
+        value = float(score)
+    elif metric == "score_per_pair":
+        if score_per_pair is None:
+            raise ValueError("score_per_pair is required for this calibration")
+        value = float(score_per_pair)
+    elif metric == "score_per_residue":
+        if score_per_residue is None:
+            raise ValueError(
+                "score_per_residue is required for this calibration")
+        value = float(score_per_residue)
+    else:
+        raise ValueError(
+            "unsupported hydrophobic calibration score_metric {!r}".format(
+                metric))
+    effective = value * (cdr_factor if in_cdr else 1.0)
+    if effective >= bands["high"]:
+        risk = "high"
+    elif effective >= bands["elevated"]:
+        risk = "elevated"
+    else:
+        risk = "low"
+    if source == "calibrated":
+        origin = "calibrated bands from {} ({}, n={})".format(
+            cal.hydro_metadata.get("source", cal.source), metric,
+            cal.hydro_metadata.get("n_samples", "n/a"))
+    else:
+        origin = ("uncalibrated prior bands (explicitly enabled with "
+                  "--hydrophobic-risk prior; tap_kd score only)")
+    basis = ("local hydrophobic {} {:.4f} (raw score {:.3f}); effective "
+             "{:.4f}{}; {}; scale={}".format(
+                 metric, value, score, effective,
+                 " (x{:.2f} CDR vicinity)".format(cdr_factor)
+                 if in_cdr else "", origin, scale))
+    return risk, basis, source
+
+
+def cluster_hydrophobic_patches(
+    residues: Sequence["tap_core.Residue"],
+    pair_dist: Dict[Tuple[int, int], float],
+    min_rel_sasa_pct: float = HYDROPHOBIC_SURFACE_REL_SASA,
+    cutoff: float = HYDROPHOBIC_PATCH_CUTOFF,
+    min_residues: int = HYDROPHOBIC_MIN_RESIDUES,
+    scale: str = "tap_kd",
+    risk_mode: str = "calibrated",
+    interface_keys: Optional[Set[Tuple[str, int, str]]] = None,
+    terminal_keys: Optional[Set[Tuple[str, int, str]]] = None,
+    calibration: Optional[PatchCalibration] = None,
+) -> List[HydrophobicPatch]:
+    """Cluster exposed hydrophobic residues into 3D patches.
+
+    Hydrophobicity is pH-independent, so patches are reported once.  The
+    defaults are intentionally stricter than the charge-patch graph:
+    rSASA >= 20 %, 6 A clustering, and at least 3 residues per patch.
+    Clusters below ``min_residues`` are dropped (with the default 3, single-
+    and two-residue clusters are not reported as patches).
+
+    Node selection uses the conventional TAP hydrophobic class ``AVILMFWY``
+    for ``tap_kd``; for ``kd_raw`` only residues with a positive raw weight
+    are nodes (W/Y are therefore excluded under raw Kyte-Doolittle).
+
+    ``score`` is the unordered pair sum ``sum h_i*h_j/r^2`` over the cluster.
+    ``score_ordered_pair_sum`` is its ordered counterpart (2*score), which is
+    a local descriptive quantity and **not** the TAP ``PSH`` metric.
+    """
+    _validate_hydrophobic_scale(scale)
+    if min_rel_sasa_pct <= 0.0:
+        raise ValueError("hydrophobic exposure cutoff must be > 0")
+    if cutoff <= 0.0:
+        raise ValueError("hydrophobic clustering cutoff must be > 0")
+    if min_residues < 1:
+        raise ValueError("hydrophobic min_residues must be >= 1")
+    if risk_mode not in HYDROPHOBIC_RISK_MODES:
+        raise ValueError(
+            "hydrophobic risk mode must be one of {}".format(
+                ", ".join(HYDROPHOBIC_RISK_MODES)))
+    if risk_mode == "prior":
+        if (scale != "tap_kd"
+                or abs(min_rel_sasa_pct - HYDROPHOBIC_SURFACE_REL_SASA) > 1e-9
+                or abs(cutoff - HYDROPHOBIC_PATCH_CUTOFF) > 1e-9
+                or int(min_residues) != int(HYDROPHOBIC_MIN_RESIDUES)):
+            raise ValueError(
+                "--hydrophobic-risk prior is defined only for the default "
+                "tap_kd graph (exposure 20.0 %, cutoff 6.0 A, min_residues 3); "
+                "supply a matching hydrophobic calibration block instead")
+    if (risk_mode == "calibrated" and calibration is not None
+            and calibration.hydro_calibrated):
+        _validate_hydrophobic_calibration_compatibility(
+            calibration, exposure_cutoff=min_rel_sasa_pct, cutoff=cutoff,
+            min_residues=min_residues, scale=scale)
+    interface_keys = interface_keys or set()
+    terminal_keys = terminal_keys or set()
+    nodes: List[int] = []
+    node_weight: Dict[int, float] = {}
+    for idx, res in enumerate(residues):
+        if res.aa not in HYDROPHOBIC_RESIDUES:
+            continue
+        weight = _residue_hydrophobicity(res, scale)
+        if weight <= 0.0:
+            continue
+        rel = getattr(res, "rel_sasa", 0.0) or 0.0
+        if rel < min_rel_sasa_pct:
+            continue
+        nodes.append(idx)
+        node_weight[idx] = weight
+
+    if not nodes:
+        return []
+
+    parent = {i: i for i in nodes}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    node_set = set(nodes)
+    for (i, j), dist in pair_dist.items():
+        if i in node_set and j in node_set and dist <= cutoff:
+            union(i, j)
+
+    clusters: Dict[int, List[int]] = defaultdict(list)
+    for idx in nodes:
+        clusters[find(idx)].append(idx)
+
+    eligible = [m for m in sorted(
+        clusters.values(), key=lambda m: (-len(m), m))
+        if len(m) >= min_residues]
+
+    patches: List[HydrophobicPatch] = []
+    for patch_id, members in enumerate(eligible, 1):
+        score = 0.0
+        n_pairs = 0
+        for i in members:
+            wi = node_weight[i]
+            for j in members:
+                if j <= i:
+                    continue
+                wj = node_weight[j]
+                d = pair_dist.get((i, j) if i < j else (j, i))
+                if d and 1e-6 < d <= cutoff:
+                    score += (wi * wj) / (d * d)
+                    n_pairs += 1
+        hsum = sum(node_weight[i] for i in members)
+        n_residues = len(members)
+        score_per_pair = score / n_pairs if n_pairs else 0.0
+        score_per_residue = score / n_residues if n_residues else 0.0
+        mean_h = hsum / n_residues if n_residues else 0.0
+        residue_sasa_sum = 0.0
+
+        res_rows: List[Dict[str, object]] = []
+        n_cdr = n_fw = n_anchor = 0
+        in_vicinity = False
+        chains: List[str] = []
+        terminal_labels: List[str] = []
+        for i in members:
+            res = residues[i]
+            label = _res_label(res)
+            region = _region_imgt(getattr(res, "imgt_pos", None))
+            is_terminal = res.key in terminal_keys
+            if is_terminal:
+                terminal_labels.append(label)
+            if res.is_cdr:
+                n_cdr += 1
+            else:
+                n_fw += 1
+            if res.is_anchor:
+                n_anchor += 1
+            if getattr(res, "in_cdr_vicinity", False):
+                in_vicinity = True
+            if res.chain not in chains:
+                chains.append(res.chain)
+            rel_sasa = getattr(res, "rel_sasa", 0.0) or 0.0
+            res_area = (rel_sasa / 100.0) * float(
+                tap_core.REF_SASA.get(res.resname, 150.0))
+            residue_sasa_sum += res_area
+            res_rows.append({
+                "label": label,
+                "chain": res.chain,
+                "aa": res.aa,
+                "imgt_pos": getattr(res, "imgt_pos", None),
+                "region": region,
+                "rel_sasa": round(rel_sasa, 1),
+                "residue_sasa_estimate": round(res_area, 1),
+                "hydrophobicity": round(node_weight[i], 3),
+                "is_cdr": bool(res.is_cdr),
+                "is_anchor": bool(res.is_anchor),
+                "is_terminus": bool(is_terminal),
+                "in_cdr_vicinity": bool(getattr(res, "in_cdr_vicinity", False)),
+                "is_interface": res.key in interface_keys,
+            })
+
+        risk, risk_basis, risk_source = _hydrophobic_patch_risk(
+            score, in_vicinity, calibration=calibration,
+            risk_mode=risk_mode, scale=scale,
+            score_per_pair=score_per_pair,
+            score_per_residue=score_per_residue)
+        patches.append(HydrophobicPatch(
+            patch_id=patch_id,
+            residues=sorted(
+                res_rows,
+                key=lambda r: (-float(str(r["hydrophobicity"])), str(r["label"]))),
+            score=round(score, 3),
+            score_ordered_pair_sum=round(2.0 * score, 3),
+            score_per_pair=round(score_per_pair, 4),
+            score_per_residue=round(score_per_residue, 4),
+            hydrophobicity_sum=round(hsum, 3),
+            mean_hydrophobicity=round(mean_h, 4),
+            residue_sasa_sum_estimate=round(residue_sasa_sum, 1),
+            n_residues=n_residues,
+            n_pairs=n_pairs,
+            scale=scale,
+            risk_basis=risk_basis,
+            risk_source=risk_source,
+            risk_calibrated=(risk_source == "calibrated"),
+            terminal_residues=terminal_labels,
+            n_cdr=n_cdr,
+            n_framework=n_fw,
+            n_anchor=n_anchor,
+            in_cdr_vicinity=in_vicinity,
+            chains=chains,
+            risk=risk,
+        ))
+    return patches
+
+
+_PTM_MOTIF_PATTERNS = (
+    ("N-glycan (NxS/T)", re.compile(r"N[^P][ST]")),
+    ("deamidation (NG)", re.compile(r"NG")),
+    ("deamidation (NS)", re.compile(r"NS")),
+    ("deamidation (NH)", re.compile(r"NH")),
+    ("deamidation (ND)", re.compile(r"ND")),
+    ("isomerization (DG)", re.compile(r"DG")),
+    ("isomerization (DS)", re.compile(r"DS")),
+    ("isomerization (DT)", re.compile(r"DT")),
+    ("isomerization (DH)", re.compile(r"DH")),
+    ("acid hydrolysis (DD)", re.compile(r"DD")),
+)
+
+
+def _overlapping_ptm_motifs(sequence: str, position: int) -> Set[str]:
+    hits: Set[str] = set()
+    for name, pattern in _PTM_MOTIF_PATTERNS:
+        for match in pattern.finditer(sequence):
+            if match.start() <= position < match.end():
+                hits.add("{}:{}".format(name, match.group(0)))
+    return hits
+
+
+def _new_ptm_motifs(sequence: str, position: int, mutant: str) -> List[str]:
+    """Sequence-only motifs newly created by a substitution at ``position``."""
+    if not (0 <= position < len(sequence)):
+        return []
+    before = _overlapping_ptm_motifs(sequence, position)
+    after_seq = sequence[:position] + mutant + sequence[position + 1:]
+    after = _overlapping_ptm_motifs(after_seq, position)
+    return sorted(after - before)
+
+
 def _sequence_effect(
     chains: Sequence[ChainInfo],
     chain_index: int,
@@ -2084,8 +2690,9 @@ def _sequence_effect(
     formulation_ph: float,
     termini_mode: str,
     kind: str,
-) -> Dict[str, Optional[float]]:
-    """Estimate the sequence-level effect of one substitution."""
+) -> Dict[str, object]:
+    """Estimate sequence-level pI/charge and new PTM motifs for a substitution."""
+    original_seq = chains[chain_index].sequence if 0 <= chain_index < len(chains) else ""
     baseline = sequence_pi_table(
         chains, pka_set, ph=ph, formulation_ph=formulation_ph,
         termini_mode=termini_mode, kind=kind)
@@ -2114,6 +2721,8 @@ def _sequence_effect(
         "delta_charge_formulation_estimate": (
             None if base_q is None or new_q is None
             else round(new_q - base_q, 3)),
+        "new_ptm_motifs": _new_ptm_motifs(
+            original_seq, position, mutant),
     }
 
 
@@ -2227,7 +2836,7 @@ def mutation_candidates(
             rationale = ("framework-exposed charge; neutral-polar swap reduces "
                          "the patch without introducing an opposite charge")
 
-        effects: Dict[str, Dict[str, Optional[float]]] = {}
+        effects: Dict[str, Dict[str, object]] = {}
         loc = pos_by_key.get(res.key)
         if loc is not None:
             ci, pos = loc
@@ -2251,6 +2860,153 @@ def mutation_candidates(
             "delta_pI_estimate": first_effect.get("delta_pI_estimate"),
             "delta_charge_formulation_estimate": first_effect.get(
                 "delta_charge_formulation_estimate"),
+            "risk": risk,
+            "rationale": rationale,
+        })
+    return out
+
+
+def hydrophobic_mutation_candidates(
+    patch: HydrophobicPatch,
+    residues: Sequence["tap_core.Residue"],
+    interface_keys: Optional[Set[Tuple[str, int, str]]] = None,
+    vhh_hallmark_keys: Optional[Set[Tuple[str, int, str]]] = None,
+    terminal_keys: Optional[Set[Tuple[str, int, str]]] = None,
+    pka_set: str = "IPC_protein",
+    ph: float = 7.4,
+    formulation_ph: float = 6.0,
+    termini_mode: str = "auto",
+    kind: str = "fab",
+    scale: str = "tap_kd",
+) -> List[Dict[str, object]]:
+    """Suggest conservative polar substitutions for a hydrophobic patch.
+
+    The filtering mirrors :func:`mutation_candidates`: CDR, FR4, IMGT
+    anchors, VHH hallmarks, termini and non-hydrophobic positions are never
+    proposed; VH/VL interface positions are flagged high risk.  Every polar
+    candidate is evaluated on the selected hydrophobicity scale and only
+    substitutions with a strictly negative delta are kept as preferred, so
+    for W/Y the S/T swaps (which are slightly more hydrophobic on the TAP
+    normalised Kyte-Doolittle scale) are reported as rejected rather than
+    recommended.  Charged alternatives are reported separately as a last
+    resort.
+
+    ``delta_hydrophobicity_weight_*`` is the intrinsic residue-scale delta
+    ``h(mutant) - h(wild-type)``; it is neither a predicted patch-score change
+    nor a folding/affinity ddG.  Sequence-only PTM motifs newly created by a
+    substitution are listed as ``new_ptm_motifs`` in each effect.
+    """
+    _validate_hydrophobic_scale(scale)
+    interface_keys = interface_keys or set()
+    vhh_hallmark_keys = vhh_hallmark_keys or set()
+    terminal_keys = terminal_keys or set()
+    by_label = {_res_label(r): r for r in residues}
+
+    chain_order: List[str] = []
+    chain_residues: Dict[str, List["tap_core.Residue"]] = defaultdict(list)
+    for res in residues:
+        if res.chain not in chain_residues:
+            chain_order.append(res.chain)
+        chain_residues[res.chain].append(res)
+    chain_infos: List[ChainInfo] = []
+    pos_by_key: Dict[Tuple[str, int, str], Tuple[int, int]] = {}
+    for ci, cid in enumerate(chain_order):
+        chain_res = chain_residues[cid]
+        seq = "".join(r.aa for r in chain_res)
+        chain_infos.append(ChainInfo(
+            name="VH" if ci == 0 and kind == "fab" else (
+                "VL" if kind == "fab" else "VHH"),
+            chain_type="H" if ci == 0 else "L",
+            sequence=seq, structure_chain=cid))
+        for pi, res in enumerate(chain_res):
+            pos_by_key[res.key] = (ci, pi)
+
+    out: List[Dict[str, object]] = []
+    for row in patch.residues:
+        res = by_label.get(str(row["label"]))
+        if res is None:
+            continue
+        aa = res.aa
+        if aa not in HYDROPHOBIC_RESIDUES:
+            continue
+        if _aa1_hydrophobicity(aa, scale) <= 0.0:
+            continue
+        if res.is_cdr:
+            continue
+        region = str(row.get("region", ""))
+        if region == "FR4":
+            continue
+        if res.is_anchor or res.key in vhh_hallmark_keys:
+            continue
+        if res.key in terminal_keys:
+            continue
+        is_interface = res.key in interface_keys
+        risk = "low"
+        if row.get("in_cdr_vicinity"):
+            risk = "medium"
+        if is_interface:
+            risk = "high"
+        if risk == "high":
+            rationale = ("VH/VL interface residue; mutation may perturb chain "
+                         "pairing - validate pairing and affinity")
+        elif risk == "medium":
+            rationale = ("near CDR/anchors; confirm paratope independence "
+                         "before mutating")
+        else:
+            rationale = ("framework-exposed hydrophobic residue; a polar "
+                         "swap that lowers hydrophobicity on the selected "
+                         "scale reduces the patch without adding charge")
+
+        weight_aa = _aa1_hydrophobicity(aa, scale)
+        neutral_pool = (["N", "Q", "S", "T"] if aa in ("W", "Y")
+                        else list(HYDROPHOBIC_TO_POLAR))
+        charged = list(HYDROPHOBIC_TO_CHARGED)
+        delta_by_sub: Dict[str, float] = {}
+        for mutant in neutral_pool + charged:
+            delta_by_sub[mutant] = round(
+                _aa1_hydrophobicity(mutant, scale) - weight_aa, 3)
+        neutral = [m for m in neutral_pool if delta_by_sub[m] < 0.0]
+        rejected = [m for m in neutral_pool if delta_by_sub[m] >= 0.0]
+
+        effects: Dict[str, Dict[str, object]] = {}
+        loc = pos_by_key.get(res.key)
+        if loc is not None:
+            ci, pos = loc
+            for mutant in neutral + charged:
+                effect = _sequence_effect(
+                    chain_infos, ci, pos, mutant, pka_set, ph,
+                    formulation_ph, termini_mode, kind)
+                effect["delta_hydrophobicity_weight_estimate"] = (
+                    delta_by_sub[mutant])
+                effects[mutant] = effect
+        first = neutral[0] if neutral else None
+        first_effect = effects.get(first, {}) if first else {}
+        out.append({
+            "label": str(row["label"]),
+            "aa": aa,
+            "region": region,
+            "rel_sasa": row.get("rel_sasa"),
+            "hydrophobicity": row.get("hydrophobicity"),
+            "is_interface": is_interface,
+            "is_terminus": False,
+            "scale": scale,
+            "preferred_substitutions": neutral,
+            "rejected_preferred_substitutions": rejected,
+            "charged_substitution_options": charged,
+            "substitution_effects": effects,
+            "delta_hydrophobicity_weight_by_substitution": delta_by_sub,
+            "delta_definition": (
+                "h(mutant)-h(wild-type) on the selected intrinsic scale; "
+                "not a patch-score delta or ddG"),
+            "delta_pI_estimate": first_effect.get("delta_pI_estimate"),
+            "delta_charge_formulation_estimate": first_effect.get(
+                "delta_charge_formulation_estimate"),
+            "delta_hydrophobicity_weight_estimate": (
+                delta_by_sub[first] if first else None),
+            "new_ptm_motifs_by_substitution": {
+                m: effects[m].get("new_ptm_motifs", [])
+                for m in neutral + charged if m in effects
+            },
             "risk": risk,
             "rationale": rationale,
         })
@@ -2456,6 +3212,50 @@ def build_recommendations(result: Dict[str, object]) -> List[Dict[str, str]]:
                     "(ThermoMPNN), PTM motifs, and paratope contacts before "
                     "building variants.".format("; ".join(labels)),
                 )
+
+    # --- hydrophobic patches ------------------------------------------------
+    hydro_patches = result.get("hydrophobic_patches", [])
+    if isinstance(hydro_patches, list):
+        for patch in hydro_patches:
+            if not isinstance(patch, dict):
+                continue
+            if patch.get("risk") not in ("elevated", "high"):
+                continue
+            # Only emit risk-band recommendations when the bands come from a
+            # local calibration or an explicit --hydrophobic-risk prior opt-in.
+            if not (patch.get("risk_calibrated")
+                    or patch.get("risk_source") == "prior"):
+                continue
+            cands = patch.get("mutation_candidates", [])
+            labels = []
+            if isinstance(cands, list):
+                for c in cands[:6]:
+                    if isinstance(c, dict):
+                        labels.append("{} ({})".format(
+                            c.get("label"),
+                            "/".join(c.get("preferred_substitutions", [])[:3])))
+            if labels:
+                detail = (
+                    "Risk source: {}. Candidate framework positions: {}. "
+                    "Prefer polar swaps with a negative intrinsic "
+                    "delta_hydrophobicity_weight_estimate that do not "
+                    "introduce a charge patch; check new_ptm_motifs, "
+                    "humanness (BioPhi), stability "
+                    "(ThermoMPNN), PTM motifs, and paratope contacts before "
+                    "building variants.".format(
+                        patch.get("risk_source", ""), "; ".join(labels)))
+            else:
+                detail = (
+                    "No framework-safe candidate passed the CDR/FR4/anchor/"
+                    "terminus filters. Inspect the patch residues manually; "
+                    "do not mutate CDR or VHH hallmark positions.")
+            add(
+                "hydrophobic_patch", "caution",
+                "{} HYDROPHOBIC patch (score {}, risk source {})".format(
+                    str(patch.get("risk")).upper(), patch.get("score"),
+                    patch.get("risk_source", "")),
+                detail,
+            )
 
     # --- formulation -------------------------------------------------------
     if pi_selected is not None:
@@ -2757,6 +3557,7 @@ def analyze_sequence(
         "fv": fv,
         "tap": {},
         "patches": [],
+        "hydrophobic_patches": [],
         "ionizable_residues": [],
         "structure_quality": None,
         "recommendations": [],
@@ -2995,6 +3796,11 @@ def analyze_structure(
     patch_calibration: Optional[PatchCalibration] = None,
     provenance_override: str = "auto",
     patch_cutoff: float = PATCH_CUTOFF,
+    hydrophobic_exposure_cutoff: float = HYDROPHOBIC_SURFACE_REL_SASA,
+    hydrophobic_cutoff: float = HYDROPHOBIC_PATCH_CUTOFF,
+    hydrophobic_min_residues: int = HYDROPHOBIC_MIN_RESIDUES,
+    hydrophobic_scale: str = "tap_kd",
+    hydrophobic_risk: str = "calibrated",
     temperature: float = 298.15,
     propka_inactive_threshold: float = PROPKA_INACTIVE_PKA,
 ) -> Dict[str, object]:
@@ -3011,6 +3817,18 @@ def analyze_structure(
             "--provenance must be auto, predicted, or experimental")
     if patch_cutoff <= 0.0:
         raise ValueError("--patch-cutoff must be > 0")
+    if not (0.0 < hydrophobic_exposure_cutoff <= 100.0):
+        raise ValueError(
+            "--hydrophobic-exposure-cutoff must be in (0, 100] %")
+    if hydrophobic_cutoff <= 0.0:
+        raise ValueError("--hydrophobic-cutoff must be > 0")
+    if hydrophobic_min_residues < 1:
+        raise ValueError("--hydrophobic-min-residues must be >= 1")
+    _validate_hydrophobic_scale(hydrophobic_scale)
+    if hydrophobic_risk not in HYDROPHOBIC_RISK_MODES:
+        raise ValueError(
+            "--hydrophobic-risk must be one of {}".format(
+                ", ".join(HYDROPHOBIC_RISK_MODES)))
     if temperature <= 0.0:
         raise ValueError("--temperature must be > 0")
     if propka_inactive_threshold <= 0.0:
@@ -3058,14 +3876,26 @@ def analyze_structure(
         res.rel_sasa = rel_sasa.get(idx, 0.0)
     counts = tap_core.annotate_residues(fvi)
 
-    # Two distance maps are needed:
+    # Distance maps:
     #  * the TAP map (7.5 A) reproduces the published neighbour definition
     #    used for PSH/PPC/PNC and must not change;
-    #  * the patch map uses the documented 8 A patch-graph cutoff.
+    #  * the charge-patch map uses the documented 8 A graph cutoff;
+    #  * the hydrophobic-patch map uses its own, stricter 6 A cutoff.
+    # A map is rebuilt whenever its cutoff differs from an existing map so
+    # the score never sums pairs outside the graph that formed the cluster.
     pair_dist = tap_core.build_pair_distances(fvi)
-    patch_pair_dist = (pair_dist if tap_core.NEIGHBOUR_CUTOFF >= patch_cutoff
-                       else tap_core.build_pair_distances(
-                           fvi, cutoff=patch_cutoff))
+    if abs(patch_cutoff - tap_core.NEIGHBOUR_CUTOFF) < 1e-9:
+        patch_pair_dist = pair_dist
+    else:
+        patch_pair_dist = tap_core.build_pair_distances(
+            fvi, cutoff=patch_cutoff)
+    if abs(hydrophobic_cutoff - tap_core.NEIGHBOUR_CUTOFF) < 1e-9:
+        hydro_pair_dist = pair_dist
+    elif abs(hydrophobic_cutoff - patch_cutoff) < 1e-9:
+        hydro_pair_dist = patch_pair_dist
+    else:
+        hydro_pair_dist = tap_core.build_pair_distances(
+            fvi, cutoff=hydrophobic_cutoff)
     vhh_hallmark_keys: Set[Tuple[str, int, str]] = set()
     if kind == "vhh" and vh is not None:
         for r in fvi:
@@ -3396,6 +4226,130 @@ def analyze_structure(
             }
             patches.append(row)
 
+    hydrophobic_patches: List[Dict[str, object]] = []
+    for patch in cluster_hydrophobic_patches(
+            fvi, hydro_pair_dist,
+            min_rel_sasa_pct=hydrophobic_exposure_cutoff,
+            cutoff=hydrophobic_cutoff,
+            min_residues=hydrophobic_min_residues,
+            scale=hydrophobic_scale,
+            risk_mode=hydrophobic_risk,
+            interface_keys=interface_keys,
+            terminal_keys=terminal_keys, calibration=patch_calibration):
+        hydrophobic_patches.append({
+            "patch_id": patch.patch_id,
+            "n_residues": patch.n_residues,
+            "n_pairs": patch.n_pairs,
+            "score": patch.score,
+            "score_ordered_pair_sum": patch.score_ordered_pair_sum,
+            "score_per_pair": patch.score_per_pair,
+            "score_per_residue": patch.score_per_residue,
+            "hydrophobicity_sum": patch.hydrophobicity_sum,
+            "mean_hydrophobicity": patch.mean_hydrophobicity,
+            "residue_sasa_sum_estimate": patch.residue_sasa_sum_estimate,
+            "scale": patch.scale,
+            "risk": patch.risk,
+            "risk_source": patch.risk_source,
+            "risk_calibrated": patch.risk_calibrated,
+            "risk_basis": patch.risk_basis,
+            "n_cdr": patch.n_cdr,
+            "n_framework": patch.n_framework,
+            "n_anchor": patch.n_anchor,
+            "in_cdr_vicinity": patch.in_cdr_vicinity,
+            "terminal_residues": patch.terminal_residues,
+            "chains": patch.chains,
+            "residues": patch.residues,
+            "mutation_candidates": hydrophobic_mutation_candidates(
+                patch, fvi, interface_keys=interface_keys,
+                vhh_hallmark_keys=vhh_hallmark_keys,
+                terminal_keys=terminal_keys,
+                pka_set=pka_set, ph=ph,
+                formulation_ph=formulation_ph,
+                termini_mode=resolved_termini, kind=kind,
+                scale=hydrophobic_scale),
+        })
+
+    # One-at-a-time sensitivity around the selected hydrophobic parameters.
+    # Always descriptive (risk_mode="none") so uncalibrated labels cannot leak
+    # into the sensitivity summary.
+    hydro_dist_cache: Dict[float, Dict[Tuple[int, int], float]] = {
+        round(float(tap_core.NEIGHBOUR_CUTOFF), 6): pair_dist,
+        round(float(patch_cutoff), 6): patch_pair_dist,
+        round(float(hydrophobic_cutoff), 6): hydro_pair_dist,
+    }
+
+    def _hydro_dist(cut: float) -> Dict[Tuple[int, int], float]:
+        key = round(float(cut), 6)
+        if key not in hydro_dist_cache:
+            hydro_dist_cache[key] = tap_core.build_pair_distances(
+                fvi, cutoff=cut)
+        return hydro_dist_cache[key]
+
+    sensitivity_cases: List[Tuple[object, object, float, float, int, str]] = []
+    exp_levels = sorted({
+        max(1.0, round(hydrophobic_exposure_cutoff - 10.0, 4)),
+        float(hydrophobic_exposure_cutoff),
+        min(100.0, round(hydrophobic_exposure_cutoff + 10.0, 4)),
+    })
+    cut_levels = sorted({
+        max(1.0, round(hydrophobic_cutoff - 1.0, 4)),
+        float(hydrophobic_cutoff),
+        round(hydrophobic_cutoff + 1.0, 4),
+    })
+    min_levels = sorted({
+        max(1, int(hydrophobic_min_residues) - 1),
+        int(hydrophobic_min_residues),
+        int(hydrophobic_min_residues) + 1,
+    })
+    sensitivity_cases.append((
+        None, None, float(hydrophobic_exposure_cutoff),
+        float(hydrophobic_cutoff), int(hydrophobic_min_residues),
+        hydrophobic_scale))
+    for val in exp_levels:
+        if abs(val - hydrophobic_exposure_cutoff) > 1e-9:
+            sensitivity_cases.append((
+                "exposure_cutoff_rel_sasa_pct", val, val,
+                float(hydrophobic_cutoff), int(hydrophobic_min_residues),
+                hydrophobic_scale))
+    for val in cut_levels:
+        if abs(val - hydrophobic_cutoff) > 1e-9:
+            sensitivity_cases.append((
+                "clustering_cutoff_a", val, float(hydrophobic_exposure_cutoff),
+                val, int(hydrophobic_min_residues), hydrophobic_scale))
+    for val in min_levels:
+        if val != int(hydrophobic_min_residues):
+            sensitivity_cases.append((
+                "min_residues", val, float(hydrophobic_exposure_cutoff),
+                float(hydrophobic_cutoff), int(val), hydrophobic_scale))
+    for scale_val in HYDROPHOBIC_SCALES:
+        if scale_val != hydrophobic_scale:
+            sensitivity_cases.append((
+                "scale", scale_val, float(hydrophobic_exposure_cutoff),
+                float(hydrophobic_cutoff), int(hydrophobic_min_residues),
+                scale_val))
+    hydrophobic_sensitivity: List[Dict[str, object]] = []
+    for varied, varied_value, exp_c, cut_c, min_c, scale_c in sensitivity_cases:
+        cases_patches = cluster_hydrophobic_patches(
+            fvi, _hydro_dist(cut_c),
+            min_rel_sasa_pct=exp_c, cutoff=cut_c, min_residues=min_c,
+            scale=scale_c, risk_mode="none",
+            interface_keys=interface_keys, terminal_keys=terminal_keys)
+        hydrophobic_sensitivity.append({
+            "changed_parameter": varied,
+            "changed_value": varied_value,
+            "exposure_cutoff_rel_sasa_pct": exp_c,
+            "clustering_cutoff_a": cut_c,
+            "min_residues": min_c,
+            "scale": scale_c,
+            "n_patches": len(cases_patches),
+            "total_residues": sum(p.n_residues for p in cases_patches),
+            "max_score": (max(p.score for p in cases_patches)
+                          if cases_patches else 0.0),
+            "max_score_per_residue": (
+                max(p.score_per_residue for p in cases_patches)
+                if cases_patches else 0.0),
+        })
+
     ionizable_rows = []
     for g in sorted(groups, key=lambda x: (x.structure_chain or "", x.resseq, x.icode)):
         key = (None if g.structure_chain is None
@@ -3502,11 +4456,65 @@ def analyze_structure(
             "n_residues": counts["n_residues"],
         },
         "patches": patches,
+        "hydrophobic_patches": hydrophobic_patches,
+        "hydrophobic_sensitivity": hydrophobic_sensitivity,
+        "hydrophobic_patch_parameters": {
+            "exposure_cutoff_rel_sasa_pct": hydrophobic_exposure_cutoff,
+            "clustering_cutoff_a": hydrophobic_cutoff,
+            "min_residues": hydrophobic_min_residues,
+            "scale": hydrophobic_scale,
+            "node_selection": (
+                "conventional TAP hydrophobic class AVILMFWY"
+                if hydrophobic_scale == "tap_kd"
+                else "AVILMFWY residues with positive raw KD weight"),
+            "risk_mode": hydrophobic_risk,
+            "risk_source": (
+                "calibrated" if (
+                    hydrophobic_risk == "calibrated"
+                    and patch_calibration.hydro_calibrated)
+                else "prior" if hydrophobic_risk == "prior"
+                else "unclassified" if hydrophobic_risk == "calibrated"
+                else "disabled"),
+            "risk_calibrated": bool(
+                hydrophobic_risk == "calibrated"
+                and patch_calibration.hydro_calibrated),
+            "risk_calibrated_in_file": bool(
+                patch_calibration.hydro_calibrated),
+            "risk_score_metric": (
+                patch_calibration.hydro_metric
+                if (hydrophobic_risk == "calibrated"
+                    and patch_calibration.hydro_calibrated)
+                else "score" if hydrophobic_risk == "prior" else None),
+            "score_definition": HYDROPHOBIC_SCORE_DEFINITION,
+            "score_ordered_pair_sum_note": (
+                "derived 2*score diagnostic for this cluster; redundant and "
+                "NOT the TAP PSH metric"),
+            "mean_hydrophobicity_note": (
+                "mean over selected hydrophobic nodes only; not a whole-patch "
+                "polarity measure"),
+            "residue_sasa_sum_estimate_note": (
+                "sum(rSASA/100 * Tien max SASA) in A^2; residue-SASA sum "
+                "estimate, not a contiguous patch surface area"),
+            "delta_hydrophobicity_note": (
+                "candidate delta is h(mutant)-h(wild-type) on the selected "
+                "intrinsic scale; not a patch-score delta or ddG"),
+            "ptm_motif_note": (
+                "new_ptm_motifs is sequence-pattern-only and ignores exposure"),
+        },
         "patch_calibration": {
             "source": patch_calibration.source,
             "positive": dict(patch_calibration.pos),
             "negative": dict(patch_calibration.neg),
+            "hydrophobic": dict(patch_calibration.hydro),
+            "hydrophobic_bands_supplied": bool(
+                patch_calibration.hydro_bands_supplied),
+            "hydrophobic_calibrated": bool(
+                patch_calibration.hydro_calibrated),
+            "hydrophobic_metadata": dict(
+                patch_calibration.hydro_metadata),
+            "hydrophobic_risk_mode": hydrophobic_risk,
             "cdr_factor": patch_calibration.cdr_factor,
+            "hydrophobic_cdr_factor": patch_calibration.hydro_cdr_factor,
         },
         "ionizable_residues": ionizable_rows,
         "structure_quality": quality,

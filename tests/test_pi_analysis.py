@@ -63,6 +63,24 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def _full_hydro_block(elevated=1.0, high=4.0, **overrides):
+    block = {
+        "elevated": elevated,
+        "high": high,
+        "scale": "tap_kd",
+        "exposure_cutoff_rel_sasa_pct": 20.0,
+        "clustering_cutoff_a": 6.0,
+        "min_residues": 3,
+        "score_metric": "score",
+        "score_definition": "unordered_pair_sum_h_i_h_j_over_r2",
+        "cdr_factor": 1.1,
+        "source": "test",
+        "n_samples": 10,
+    }
+    block.update(overrides)
+    return block
+
+
 def _write_synthetic_fv(path):
     serial = 1
     with open(path, "w") as fh:
@@ -221,7 +239,9 @@ def test_combined_json_carries_the_result_contract():
         for entry in data:
             for key in ("structure_model", "analysis_type",
                         "unavailable_metrics", "chains", "charge_curve",
-                        "patch_calibration", "termini_mode"):
+                        "patch_calibration", "termini_mode",
+                        "hydrophobic_patch_parameters",
+                        "hydrophobic_sensitivity"):
                 check(key in entry,
                       "combined JSON must carry {!r}: {}".format(
                           key, sorted(entry)))
@@ -229,6 +249,15 @@ def test_combined_json_carries_the_result_contract():
                   "structure mode must be declared")
             check(entry["unavailable_metrics"] == [],
                   "structure mode has no structure-dependent omission")
+            hparams = entry["hydrophobic_patch_parameters"]
+            for key in ("exposure_cutoff_rel_sasa_pct", "clustering_cutoff_a",
+                        "min_residues", "scale", "risk_mode",
+                        "risk_calibrated", "risk_source",
+                        "risk_score_metric", "node_selection",
+                        "score_definition"):
+                check(key in hparams,
+                      "combined hydrophobic parameters missing {!r}".format(
+                          key))
     finally:
         for name in os.listdir(out):
             os.remove(os.path.join(out, name))
@@ -400,6 +429,83 @@ def test_structure_end_to_end():
           "Fab should have at least one VH/VL interface patch residue")
     check(any("pI" in r["category"] for r in result["recommendations"]),
           "missing pI recommendation")
+    check(result["hydrophobic_patches"], "expected hydrophobic patches")
+    hp = result["hydrophobic_patch_parameters"]
+    check(hp["exposure_cutoff_rel_sasa_pct"]
+          == pi_core.HYDROPHOBIC_SURFACE_REL_SASA,
+          "hydrophobic exposure default missing from result metadata")
+    check(hp["clustering_cutoff_a"] == pi_core.HYDROPHOBIC_PATCH_CUTOFF,
+          "hydrophobic cutoff default missing from result metadata")
+    check(hp["min_residues"] == pi_core.HYDROPHOBIC_MIN_RESIDUES,
+          "hydrophobic min-residues default missing from result metadata")
+    check(hp["risk_calibrated"] is False,
+          "default hydrophobic risk must not claim calibration")
+    check(hp["risk_source"] == "unclassified",
+          "effective risk_source should reflect uncalibrated default")
+    check(hp["risk_score_metric"] is None,
+          "risk_score_metric must be null when no calibration is applied")
+    check(hp["node_selection"],
+          "node-selection convention must be documented in parameters")
+    check(result.get("hydrophobic_sensitivity"),
+          "expected hydrophobic parameter sensitivity summary")
+    base_rows = [r for r in result["hydrophobic_sensitivity"]
+                 if r["changed_parameter"] is None]
+    check(len(base_rows) == 1,
+          "sensitivity summary needs exactly one baseline row")
+    check(base_rows[0]["n_patches"] == len(result["hydrophobic_patches"]),
+          "sensitivity baseline must match the reported patch count")
+    check(all("risk" not in r for r in result["hydrophobic_sensitivity"]),
+          "sensitivity sweep must stay descriptive (no risk labels)")
+    for patch in result["hydrophobic_patches"]:
+        check(patch["residues"], "empty hydrophobic patch")
+        check(patch["risk"] == "unclassified",
+              "uncalibrated hydrophobic patches must be descriptive only")
+        check(patch["risk_source"] == "uncalibrated",
+              "hydrophobic risk source should be uncalibrated")
+        check(patch["risk_calibrated"] is False,
+              "default hydrophobic risk_calibrated should be false")
+        check(patch["n_residues"] >= pi_core.HYDROPHOBIC_MIN_RESIDUES,
+              "hydrophobic patch below min_residues")
+        check(patch["n_pairs"] >= 1, "hydrophobic patch must have pairs")
+        check(patch["score_per_pair"] > 0 and patch["score_per_residue"] > 0,
+              "normalised hydrophobic scores missing")
+        check(patch["mean_hydrophobicity"] > 0,
+              "mean hydrophobicity missing")
+        check(patch["residue_sasa_sum_estimate"] > 0,
+              "residue SASA sum estimate missing")
+        check("sasa_area_estimate" not in patch,
+              "old sasa_area_estimate name must not remain")
+        check(abs(patch["score_ordered_pair_sum"]
+                  - 2.0 * patch["score"]) <= 0.002,
+              "score_ordered_pair_sum must equal 2*score")
+        check("score_tap" not in patch,
+              "hydrophobic score must not be mislabelled score_tap")
+        for row in patch["residues"]:
+            check(row["aa"] in pi_core.HYDROPHOBIC_RESIDUES,
+                  "non-hydrophobic residue in hydrophobic patch: {}".format(row))
+            check(row["rel_sasa"] >= pi_core.HYDROPHOBIC_SURFACE_REL_SASA,
+                  "buried residue in hydrophobic patch")
+    check(not any("HYDROPHOBIC patch (score" in r["message"]
+                  for r in result["recommendations"]),
+          "uncalibrated hydrophobic risk must not drive risk-band recommendations")
+    text = pi_analyzer.format_text_report(result, max_patches=2)
+    check("HYDROPHOBIC PATCHES" in text,
+          "text report must show the hydrophobic patch table")
+    check("S/pair" in text and "MeanH" in text and "SASA_sum" in text,
+          "text report must show normalised hydrophobic metrics")
+    check("Parameters: exposure" in text,
+          "text report must show hydrophobic parameters")
+    check("HYDROPHOBIC PARAMETER SENSITIVITY" in text,
+          "text report must show hydrophobic sensitivity")
+    with tempfile.TemporaryDirectory() as tmp:
+        md_path = os.path.join(tmp, "report.md")
+        pi_analyzer.save_markdown_report(result, md_path, max_patches=2)
+        with open(md_path) as fh:
+            md = fh.read()
+    check("## Hydrophobic patches" in md and "Parameters: exposure" in md,
+          "Markdown report must show hydrophobic parameters")
+    check("### Hydrophobic parameter sensitivity" in md,
+          "Markdown report must show hydrophobic sensitivity")
 
 
 def test_patch_candidate_filters():
@@ -465,6 +571,219 @@ def test_patch_candidate_filters():
     labels = {c["label"] for c in mutation_candidates(positive, residues)}
     check("H11" in labels, "positive residue should be a candidate in a positive patch")
     check("H10" not in labels, "negative residue must not be mutated in a positive patch")
+
+
+def test_hydrophobic_patch_clustering_and_candidates():
+    """Hydrophobic patches use their own graph, metrics and candidate rules."""
+    residues = [
+        _residue("H", 10, "V", 10, in_cdr_vicinity=True),
+        _residue("H", 11, "L", 11),
+        _residue("H", 12, "S", 12),
+        _residue("H", 13, "I", 13),
+        _residue("H", 14, "F", 118),
+        _residue("H", 15, "W", 15, is_cdr=True),
+        _residue("H", 16, "A", 26, is_anchor=True),
+        _residue("H", 17, "V", 2),
+        _residue("H", 18, "W", 18),
+    ]
+    residues[3].rel_sasa = 2.0
+    wa = pi_core.AA1_HYDROPHOBICITY["V"]
+    residues[0].hydrophobicity = 1.111  # simulate a TAP salt-bridge rewrite
+    check(abs(pi_core._residue_hydrophobicity(residues[0]) - wa) < 1e-9,
+          "hydrophobicity must come from resname, not res.hydrophobicity")
+    pair_dist = {
+        (0, 1): 5.0, (1, 8): 5.0, (1, 5): 6.0, (0, 4): 5.0,
+        (0, 6): 5.0, (1, 7): 5.0,
+    }
+    patches = pi_core.cluster_hydrophobic_patches(residues, pair_dist)
+    check(len(patches) == 1, "expected one hydrophobic patch")
+    patch = patches[0]
+    labels = {r["label"] for r in patch.residues}
+    for expected in ("H10", "H11", "H118", "H15", "H26", "H2", "H18"):
+        check(expected in labels, "{} should be in the hydrophobic patch".format(expected))
+    check("H12" not in labels, "Ser must not be in a hydrophobic patch")
+    check("H13" not in labels, "buried residue must not be in a patch")
+    check(patch.n_residues == 7 and patch.n_pairs == 6,
+          "patch size/pair count wrong")
+    check(patch.score_per_pair > 0 and patch.score_per_residue > 0,
+          "normalised hydrophobic scores missing")
+    check(abs(patch.score_ordered_pair_sum - 2.0 * patch.score) < 0.002,
+          "ordered pair sum must equal 2*score")
+    check(patch.mean_hydrophobicity > 0
+          and patch.residue_sasa_sum_estimate > 0,
+          "mean hydrophobicity / residue SASA sum missing")
+    check(patch.risk == "unclassified" and patch.risk_source == "uncalibrated",
+          "default hydrophobic patch must be descriptive only")
+    check(patch.n_cdr == 1 and patch.n_anchor == 1,
+          "patch should track CDR and anchor composition")
+
+    check(pi_core.cluster_hydrophobic_patches(
+        residues, pair_dist, min_residues=8) == [],
+        "clusters below min_residues should not be reported")
+    check(pi_core.cluster_hydrophobic_patches(
+        residues, pair_dist, min_rel_sasa_pct=99.0) == [],
+        "high exposure cutoff should filter all residues")
+    raw_patch = pi_core.cluster_hydrophobic_patches(
+        residues, pair_dist, scale="kd_raw")[0]
+    raw_labels = {r["label"] for r in raw_patch.residues}
+    check("H15" not in raw_labels and "H18" not in raw_labels,
+          "raw KD scale must not treat W/Y as hydrophobic nodes")
+
+    cands = pi_core.hydrophobic_mutation_candidates(
+        patch, residues,
+        terminal_keys={("H", 17, " ")})
+    cand_labels = {c["label"] for c in cands}
+    check("H10" in cand_labels and "H11" in cand_labels and "H18" in cand_labels,
+          "framework hydrophobics should be candidates")
+    for excluded in ("H12", "H13", "H118", "H15", "H26", "H2"):
+        check(excluded not in cand_labels,
+              "{} must not be a hydrophobic candidate".format(excluded))
+    h10 = [c for c in cands if c["label"] == "H10"][0]
+    check(set(h10["preferred_substitutions"]) <= {"S", "T", "N", "Q"},
+          "preferred hydrophobic replacements should be neutral polar")
+    check(all(v < 0 for v in
+              h10["delta_hydrophobicity_weight_by_substitution"].values()),
+          "V polar candidates should all lower hydrophobicity")
+    check(h10["delta_hydrophobicity_weight_estimate"] < 0,
+          "polar replacement should lower normalised hydrophobicity")
+    check("delta_definition" in h10,
+          "candidate must state what the delta means")
+    check("delta_hydrophobicity_by_substitution" not in h10
+          and "delta_hydrophobicity_estimate" not in h10,
+          "old delta names must not remain")
+    check(h10["risk"] == "medium",
+          "CDR-vicinity candidate should carry medium risk")
+    h18 = [c for c in cands if c["label"] == "H18"][0]
+    check(set(h18["preferred_substitutions"]) == {"N", "Q"},
+          "W should only prefer N/Q; S/T increase TAP-normalised hydrophobicity")
+    check(set(h18["rejected_preferred_substitutions"]) == {"S", "T"},
+          "W -> S/T should be reported as rejected")
+    check(h18["delta_hydrophobicity_weight_by_substitution"]["S"] > 0,
+          "W -> S delta should be positive on TAP scale")
+    check(all(effect["delta_hydrophobicity_weight_estimate"] is not None
+              for effect in h18["substitution_effects"].values()),
+          "every retained effect should carry a delta_h weight estimate")
+    check(all("new_ptm_motifs" in effect
+              for effect in h18["substitution_effects"].values()),
+          "sequence effects must carry new PTM motif annotations")
+    h11 = [c for c in cands if c["label"] == "H11"][0]
+    check("new_ptm_motifs_by_substitution" in h11,
+          "hydrophobic candidates must carry PTM motif annotations")
+    if "N" in h11.get("preferred_substitutions", []):
+        check(any("deamidation (NS)" in m
+                  for m in h11["new_ptm_motifs_by_substitution"].get("N", [])),
+              "H11 L->N should flag the new NS deamidation motif")
+    check(pi_core._new_ptm_motifs("VLSIFWAVW", 1, "N")
+          == ["deamidation (NS):NS"],
+          "PTM motif helper should report the created NS motif")
+    try:
+        pi_core.cluster_hydrophobic_patches(
+            residues, pair_dist, risk_mode="prior", scale="kd_raw")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("prior mode must reject non-default scale")
+
+
+def test_hydrophobic_patch_calibration():
+    cal = pi_core.PatchCalibration(
+        hydro={"elevated": 1.0, "high": 4.0}, hydro_calibrated=True,
+        hydro_metric="score", hydro_cdr_factor=1.1,
+        cdr_factor=1.25, source="test")
+    risk, _, source = pi_core._hydrophobic_patch_risk(
+        2.5, False, calibration=cal)
+    check(risk == "elevated" and source == "calibrated",
+          "calibrated hydrophobic bands must be applied, got {}".format(risk))
+    cdr_risk, _, _ = pi_core._hydrophobic_patch_risk(
+        3.5, True, calibration=cal)
+    check(cdr_risk == "elevated",
+          "hydrophobic CDR factor must be used instead of the charge factor")
+    cal_metric = pi_core.PatchCalibration(
+        hydro={"elevated": 1.0, "high": 4.0}, hydro_calibrated=True,
+        hydro_metric="score_per_residue", hydro_cdr_factor=1.1,
+        cdr_factor=1.25, source="test")
+    metric_risk, metric_basis, _ = pi_core._hydrophobic_patch_risk(
+        10.0, False, calibration=cal_metric, score_per_residue=2.0)
+    check(metric_risk == "elevated" and "score_per_residue" in metric_basis,
+          "risk must use the calibrated metric, got {} / {}".format(
+              metric_risk, metric_basis))
+    default_risk, _, default_source = pi_core._hydrophobic_patch_risk(
+        2.5, False)
+    check(default_risk == "unclassified" and default_source == "uncalibrated",
+          "without calibration hydrophobic risk must be unclassified")
+    prior_risk, _, prior_source = pi_core._hydrophobic_patch_risk(
+        2.5, False, risk_mode="prior")
+    check(prior_risk == "high" and prior_source == "prior",
+          "explicit prior mode must apply the documented bands")
+    none_risk, _, none_source = pi_core._hydrophobic_patch_risk(
+        2.5, False, risk_mode="none")
+    check(none_risk == "unclassified" and none_source == "disabled",
+          "none mode must disable risk labels")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "cal.json")
+        with open(path, "w") as fh:
+            json.dump({"hydrophobic": _full_hydro_block(
+                score_metric="score_per_residue", cdr_factor=1.5)}, fh)
+        loaded = pi_core.load_patch_calibration(path)
+        check(loaded.hydro_calibrated is True,
+              "complete hydrophobic block must mark calibration as present")
+        check(loaded.hydro == {"elevated": 1.0, "high": 4.0},
+              "hydrophobic bands not loaded")
+        check(loaded.hydro_metric == "score_per_residue",
+              "hydrophobic score metric not loaded")
+        check(loaded.hydro_cdr_factor == 1.5
+              and loaded.cdr_factor == 1.25,
+              "hydrophobic and charge CDR factors must remain separate")
+        check(loaded.hydro_metadata.get("source") == "test"
+              and loaded.hydro_metadata.get("n_samples") == 10,
+              "hydrophobic metadata not retained")
+        bad = os.path.join(tmp, "bad.json")
+        with open(bad, "w") as fh:
+            json.dump({"hydrophobic": {"high": 4.0}}, fh)
+        try:
+            pi_core.load_patch_calibration(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "incomplete hydrophobic calibration block must be rejected")
+        unknown = os.path.join(tmp, "unknown.json")
+        with open(unknown, "w") as fh:
+            json.dump({"hydrophobic": _full_hydro_block(extra_key=1)}, fh)
+        try:
+            pi_core.load_patch_calibration(unknown)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "unknown hydrophobic calibration keys must be rejected")
+        wrong_def = os.path.join(tmp, "wrong_def.json")
+        with open(wrong_def, "w") as fh:
+            json.dump({"hydrophobic": _full_hydro_block(
+                score_definition="psh")}, fh)
+        try:
+            pi_core.load_patch_calibration(wrong_def)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "wrong hydrophobic score definition must be rejected")
+        # Metadata mismatch with the current graph must fail rather than
+        # silently applying bands from a different parameterisation.
+        residues = [
+            _residue("H", 10, "V", 10),
+            _residue("H", 11, "L", 11),
+        ]
+        try:
+            pi_core.cluster_hydrophobic_patches(
+                residues, {(0, 1): 5.0}, calibration=loaded,
+                min_rel_sasa_pct=10.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "mismatched hydrophobic calibration metadata must be rejected")
 
 
 def test_reports_and_cli():
@@ -1189,6 +1508,8 @@ def run_all_tests():
         test_propka_parser,
         test_structure_end_to_end,
         test_patch_candidate_filters,
+        test_hydrophobic_patch_clustering_and_candidates,
+        test_hydrophobic_patch_calibration,
         test_reports_and_cli,
         test_structure_model_none,
         test_termini_and_charge_curve,

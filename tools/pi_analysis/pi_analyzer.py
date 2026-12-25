@@ -90,6 +90,93 @@ def _truncate(text: str, width: int = 120) -> str:
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
+def _len_of(value: object) -> int:
+    return len(value) if isinstance(value, (list, tuple, dict)) else 0
+
+
+def _hydro_candidate_text(c: Dict[str, object]) -> str:
+    label = str(c.get("label", ""))
+    pref = [str(x) for x in (c.get("preferred_substitutions") or [])]
+    text = "{}->{}".format(label, "/".join(pref) if pref else "-")
+    extra: List[str] = []
+    rejected = [str(x) for x in (c.get("rejected_preferred_substitutions") or [])]
+    if rejected:
+        extra.append("rej:" + "/".join(rejected))
+    ptm_by_sub = c.get("new_ptm_motifs_by_substitution")
+    if isinstance(ptm_by_sub, dict):
+        ptm_items = []
+        for mutant in pref:
+            motifs = ptm_by_sub.get(mutant) or []
+            if motifs:
+                ptm_items.append("{}:{}".format(
+                    mutant, ",".join(str(m) for m in motifs)))
+        if ptm_items:
+            extra.append("PTM:" + "|".join(ptm_items))
+    if extra:
+        text += " [" + "; ".join(extra) + "]"
+    return text
+
+
+def _hydro_parameters_summary(result: Dict[str, object]) -> str:
+    hp = result.get("hydrophobic_patch_parameters", {})
+    if not isinstance(hp, dict) or not hp:
+        return ""
+    metric = hp.get("risk_score_metric")
+    return (
+        "exposure >= {} % rSASA; cutoff {} A; min_residues={}; scale={}; "
+        "risk_mode={}; risk_source={}; risk_calibrated={}; risk_score_metric={}; "
+        "score_definition={}".format(
+            hp.get("exposure_cutoff_rel_sasa_pct", "n/a"),
+            hp.get("clustering_cutoff_a", "n/a"),
+            hp.get("min_residues", "n/a"),
+            hp.get("scale", "n/a"),
+            hp.get("risk_mode", "n/a"),
+            hp.get("risk_source", "n/a"),
+            hp.get("risk_calibrated", "n/a"),
+            metric if metric is not None else "n/a",
+            hp.get("score_definition", "n/a")))
+
+
+def _hydro_sensitivity_lines(result: Dict[str, object],
+                              markdown: bool = False) -> List[str]:
+    rows = result.get("hydrophobic_sensitivity", [])
+    if not isinstance(rows, list) or not rows:
+        return []
+    lines: List[str] = []
+    if markdown:
+        lines.append("### Hydrophobic parameter sensitivity")
+        lines.append("")
+        lines.append("| Changed | Value | Patches | Residues | Max score | Max score/res |")
+        lines.append("|---------|-------|---------|----------|-----------|---------------|")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            changed = row.get("changed_parameter") or "baseline"
+            lines.append("| {} | {} | {} | {} | {} | {} |".format(
+                changed, _fmt(row.get("changed_value"), 3),
+                row.get("n_patches", 0), row.get("total_residues", 0),
+                _fmt(row.get("max_score"), 3),
+                _fmt(row.get("max_score_per_residue"), 3)))
+        lines.append("")
+        return lines
+    lines.append("  HYDROPHOBIC PARAMETER SENSITIVITY (descriptive, risk disabled)")
+    lines.append("  {:<34s} {:>8s} {:>7s} {:>8s} {:>9s} {:>11s}".format(
+        "Changed", "Value", "Patches", "Residues", "Max score", "Max score/res"))
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        changed = str(row.get("changed_parameter") or "baseline")
+        value = row.get("changed_value")
+        lines.append("  {:<34s} {:>8s} {:>7d} {:>8d} {:>9s} {:>11s}".format(
+            changed, "-" if value is None else _fmt(value, 3),
+            int(row.get("n_patches") or 0),
+            int(row.get("total_residues") or 0),
+            _fmt(row.get("max_score"), 3),
+            _fmt(row.get("max_score_per_residue"), 3)))
+    lines.append("")
+    return lines
+
+
 def _input_description(result: Dict[str, object]) -> str:
     inp = result.get("input", {})
     if not isinstance(inp, dict):
@@ -435,6 +522,57 @@ def format_text_report(
             lines.append("  ... {} more patches in JSON/CSV".format(len(ordered) - max_patches))
         lines.append("")
 
+    hydro_patches = result.get("hydrophobic_patches", [])
+    hydro_summary = _hydro_parameters_summary(result)
+    if isinstance(hydro_patches, list) and hydro_patches:
+        lines.append("-" * 88)
+        lines.append("  HYDROPHOBIC PATCHES")
+        lines.append("-" * 88)
+        lines.append("")
+        if hydro_summary:
+            lines.append("  Parameters: {}".format(hydro_summary))
+            lines.append("  Residue-SASA sum is an estimate, not contiguous patch area; "
+                         "ordered pair sum is diagnostic only.")
+            lines.append("")
+        lines.append("  {:<5s} {:>3s} {:>5s} {:>7s} {:>7s} {:>7s} {:>6s} {:>7s} {:<13s} {:<12s} {:<8s} {}".format(
+            "Patch", "N", "Pairs", "Score", "S/pair", "S/res", "MeanH", "SASA_sum",
+            "Risk", "Source", "CDR/FR", "Residues / candidates"))
+        lines.append("  {:<5s} {:>3s} {:>5s} {:>7s} {:>7s} {:>7s} {:>6s} {:>7s} {:<13s} {:<12s} {:<8s} {}".format(
+            "-" * 5, "-" * 3, "-" * 5, "-" * 7, "-" * 7, "-" * 7,
+            "-" * 6, "-" * 7, "-" * 13, "-" * 12, "-" * 8, "-" * 24))
+        ordered_h = sorted(
+            [p for p in hydro_patches if isinstance(p, dict)],
+            key=lambda p: (-float(p.get("score") or 0.0),
+                           -int(p.get("n_cdr") or 0),
+                           str(p.get("patch_id"))))
+        shown_h = ordered_h if max_patches <= 0 else ordered_h[:max_patches]
+        for p in shown_h:
+            residues = p.get("residues", [])
+            res_txt = " ".join(
+                "{}{}".format(r.get("label"), r.get("aa"))
+                for r in residues if isinstance(r, dict))
+            cands = p.get("mutation_candidates", [])
+            cand_txt = " ".join(
+                _hydro_candidate_text(c)
+                for c in cands if isinstance(c, dict))
+            detail = res_txt + (" | " + cand_txt if cand_txt else "")
+            n_res = int(p.get("n_residues") or len(residues) or 0)
+            lines.append("  {:<5s} {:>3d} {:>5d} {:>7s} {:>7s} {:>7s} {:>6s} {:>7s} {:<13s} {:<12s} {:<8s} {}".format(
+                str(p.get("patch_id", "")), n_res,
+                int(p.get("n_pairs") or 0),
+                _fmt(p.get("score")), _fmt(p.get("score_per_pair")),
+                _fmt(p.get("score_per_residue")),
+                _fmt(p.get("mean_hydrophobicity")),
+                _fmt(p.get("residue_sasa_sum_estimate"), 1),
+                str(p.get("risk", "")), str(p.get("risk_source", "")),
+                "{}/{}".format(p.get("n_cdr", 0), p.get("n_framework", 0)),
+                _truncate(detail, 100)))
+        if max_patches > 0 and len(ordered_h) > max_patches:
+            lines.append("  ... {} more hydrophobic patches in JSON/CSV".format(
+                len(ordered_h) - max_patches))
+        lines.append("")
+        lines.extend(_hydro_sensitivity_lines(result, markdown=False))
+
     if show_ionizable:
         ions = result.get("ionizable_residues", [])
         if isinstance(ions, list) and ions:
@@ -493,8 +631,12 @@ def format_text_report(
     if result.get("analysis_type") == "structure":
         lines.append("  Structure mode uses per-residue SASA burial, salt bridges and H-bonds;")
         lines.append("  the heuristic pKa shift is clamped to +/-2 pH units and screened by")
-        lines.append("  Debye-Huckel ionic strength. PROPKA is optional. Patch clustering uses")
-        lines.append("  exposed charged residues (rSASA >= 7.5 %) within 8 A.")
+        lines.append("  Debye-Huckel ionic strength. PROPKA is optional. Charge patches use")
+        lines.append("  exposed charged residues (rSASA >= 7.5 %) within 8 A. Hydrophobic")
+        lines.append("  patches use exposed AVILMFWY residues with a separate graph")
+        lines.append("  (defaults: rSASA >= 20 %, 6 A, >= 3 residues), an unordered pair")
+        lines.append("  sum score, and size-normalised diagnostics. Risk labels require a")
+        lines.append("  metadata-validated calibration block; otherwise descriptive only.")
     else:
         lines.append("  Sequence mode applies the selected pKa set to every ionizable group")
         lines.append("  without a microenvironment correction (no solvent exposure, salt bridge")
@@ -714,6 +856,51 @@ def save_markdown_report(
             lines.append("_{} more patches in JSON/CSV._".format(len(ordered) - max_patches))
         lines.append("")
 
+    hydro_patches = result.get("hydrophobic_patches", [])
+    hydro_summary = _hydro_parameters_summary(result)
+    if isinstance(hydro_patches, list) and hydro_patches:
+        lines.append("## Hydrophobic patches")
+        lines.append("")
+        if hydro_summary:
+            lines.append("Parameters: {}".format(hydro_summary))
+            lines.append("")
+            lines.append("_Residue-SASA sum is an estimate, not contiguous patch "
+                         "area; ordered pair sum is diagnostic only._")
+            lines.append("")
+        lines.append("| Patch | N | Pairs | Score | Score/pair | Score/res | MeanH | SASA_sum | Risk | Source | CDR/FR | Residues | Candidates |")
+        lines.append("|-------|---|-------|-------|------------|-----------|-------|----------|------|--------|--------|----------|------------|")
+        ordered_h = sorted(
+            [p for p in hydro_patches if isinstance(p, dict)],
+            key=lambda p: (-float(p.get("score") or 0.0),
+                           -int(p.get("n_cdr") or 0),
+                           str(p.get("patch_id"))))
+        shown_h = ordered_h if max_patches <= 0 else ordered_h[:max_patches]
+        for p in shown_h:
+            residues = p.get("residues", [])
+            res_txt = " ".join(
+                "{}{}".format(r.get("label"), r.get("aa"))
+                for r in residues if isinstance(r, dict))
+            cands = p.get("mutation_candidates", [])
+            cand_txt = " ".join(
+                _hydro_candidate_text(c)
+                for c in cands if isinstance(c, dict))
+            n_res = int(p.get("n_residues") or len(residues) or 0)
+            lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{} | {} | {} |".format(
+                p.get("patch_id", ""), n_res,
+                int(p.get("n_pairs") or 0), _fmt(p.get("score")),
+                _fmt(p.get("score_per_pair")), _fmt(p.get("score_per_residue")),
+                _fmt(p.get("mean_hydrophobicity")),
+                _fmt(p.get("residue_sasa_sum_estimate"), 1),
+                p.get("risk", ""), p.get("risk_source", ""),
+                p.get("n_cdr", 0), p.get("n_framework", 0),
+                res_txt or "-", cand_txt or "-"))
+        if max_patches > 0 and len(ordered_h) > max_patches:
+            lines.append("")
+            lines.append("_{} more hydrophobic patches in JSON/CSV._".format(
+                len(ordered_h) - max_patches))
+        lines.append("")
+        lines.extend(_hydro_sensitivity_lines(result, markdown=True))
+
     if show_ionizable:
         ions = result.get("ionizable_residues", [])
         if isinstance(ions, list) and ions:
@@ -759,9 +946,12 @@ def save_markdown_report(
     lines.append("pI is solved by bisection on the net-charge curve. Structure mode uses")
     lines.append("per-residue SASA burial, salt bridges and H-bonds; the heuristic pKa shift")
     lines.append("is clamped to +/-2 pH units and screened by Debye-Huckel ionic strength.")
-    lines.append("PROPKA is optional. Patch clustering uses exposed charged residues")
-    lines.append("(rSASA >= 7.5 %) within 8 A. Computational pI is a screening estimate;")
-    lines.append("confirm by cIEF/IEX.")
+    lines.append("PROPKA is optional. Charge patches use exposed charged residues")
+    lines.append("(rSASA >= 7.5 %) within 8 A. Hydrophobic patches use exposed AVILMFWY")
+    lines.append("residues on a separate graph (defaults: rSASA >= 20 %, 6 A, >= 3")
+    lines.append("residues) with raw and size-normalised scores; risk labels require")
+    lines.append("a hydrophobic calibration block or explicit --hydrophobic-risk prior.")
+    lines.append("Computational pI is a screening estimate; confirm by cIEF/IEX.")
     lines.append("")
     with open(output_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
@@ -771,6 +961,7 @@ def save_csv_reports(
     result: Dict[str, object],
     summary_path: str,
     patch_path: Optional[str] = None,
+    hydrophobic_path: Optional[str] = None,
 ) -> None:
     fv = result.get("fv", {})
     tap = result.get("tap", {})
@@ -807,8 +998,10 @@ def save_csv_reports(
         "tap_risk": tap.get("risk_summary", ""),
         "n_salt_bridges_tap": tap.get("n_salt_bridges_tap", ""),
         "n_salt_bridges_pka": tap.get("n_salt_bridges_pka", ""),
-        "n_patches": len(result.get("patches", []) or []),
-        "n_warnings": len(result.get("warnings", []) or []),
+        "n_patches": _len_of(result.get("patches")),
+        "n_hydrophobic_patches": _len_of(
+            result.get("hydrophobic_patches")),
+        "n_warnings": _len_of(result.get("warnings")),
     }
     with open(summary_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(row.keys()))
@@ -836,9 +1029,7 @@ def save_csv_reports(
                         for r in residues if isinstance(r, dict))
                     cands = p.get("mutation_candidates", [])
                     cand_txt = " ".join(
-                        "{}->{}".format(
-                            c.get("label"),
-                            "/".join((c.get("preferred_substitutions") or [])[:3]))
+                        _hydro_candidate_text(c)
                         for c in cands if isinstance(c, dict))
                     writer.writerow({
                         "name": result.get("name", ""),
@@ -849,6 +1040,63 @@ def save_csv_reports(
                         "score": p.get("score", ""),
                         "score_tap": p.get("score_tap", ""),
                         "risk": p.get("risk", ""),
+                        "risk_basis": p.get("risk_basis", ""),
+                        "n_cdr": p.get("n_cdr", ""),
+                        "n_framework": p.get("n_framework", ""),
+                        "n_anchor": p.get("n_anchor", ""),
+                        "in_cdr_vicinity": p.get("in_cdr_vicinity", ""),
+                        "terminal_residues": " ".join(
+                            str(r) for r in p.get("terminal_residues", [])),
+                        "chains": " ".join(str(c) for c in p.get("chains", [])),
+                        "residues": res_txt,
+                        "candidates": cand_txt,
+                    })
+
+    if hydrophobic_path:
+        hydro_patches = result.get("hydrophobic_patches", [])
+        with open(hydrophobic_path, "w", newline="", encoding="utf-8") as fh:
+            fields = [
+                "name", "patch_id", "n_residues", "n_pairs", "score",
+                "score_ordered_pair_sum", "score_per_pair",
+                "score_per_residue", "hydrophobicity_sum",
+                "mean_hydrophobicity", "residue_sasa_sum_estimate", "scale",
+                "risk", "risk_source", "risk_calibrated", "risk_basis",
+                "n_cdr", "n_framework", "n_anchor", "in_cdr_vicinity",
+                "terminal_residues", "chains", "residues", "candidates",
+            ]
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            writer.writeheader()
+            if isinstance(hydro_patches, list):
+                for p in hydro_patches:
+                    if not isinstance(p, dict):
+                        continue
+                    residues = p.get("residues", [])
+                    res_txt = " ".join(
+                        "{}{}".format(r.get("label"), r.get("aa"))
+                        for r in residues if isinstance(r, dict))
+                    cands = p.get("mutation_candidates", [])
+                    cand_txt = " ".join(
+                        _hydro_candidate_text(c)
+                        for c in cands if isinstance(c, dict))
+                    writer.writerow({
+                        "name": result.get("name", ""),
+                        "patch_id": p.get("patch_id", ""),
+                        "n_residues": p.get("n_residues", ""),
+                        "n_pairs": p.get("n_pairs", ""),
+                        "score": p.get("score", ""),
+                        "score_ordered_pair_sum": p.get(
+                            "score_ordered_pair_sum", ""),
+                        "score_per_pair": p.get("score_per_pair", ""),
+                        "score_per_residue": p.get("score_per_residue", ""),
+                        "hydrophobicity_sum": p.get("hydrophobicity_sum", ""),
+                        "mean_hydrophobicity": p.get(
+                            "mean_hydrophobicity", ""),
+                        "residue_sasa_sum_estimate": p.get(
+                            "residue_sasa_sum_estimate", ""),
+                        "scale": p.get("scale", ""),
+                        "risk": p.get("risk", ""),
+                        "risk_source": p.get("risk_source", ""),
+                        "risk_calibrated": p.get("risk_calibrated", ""),
                         "risk_basis": p.get("risk_basis", ""),
                         "n_cdr": p.get("n_cdr", ""),
                         "n_framework": p.get("n_framework", ""),
@@ -1130,6 +1378,34 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
                         metavar="A",
                         help="3D proximity cutoff for the charge-patch graph "
                              "(default: {:.1f} A)".format(pi_core.PATCH_CUTOFF))
+    parser.add_argument("--hydrophobic-exposure-cutoff", type=float,
+                        default=pi_core.HYDROPHOBIC_SURFACE_REL_SASA,
+                        metavar="PCT",
+                        help="Minimum residue rSASA (%%) for hydrophobic-patch "
+                             "nodes (default: {:.1f}%%)".format(
+                                 pi_core.HYDROPHOBIC_SURFACE_REL_SASA))
+    parser.add_argument("--hydrophobic-cutoff", type=float,
+                        default=pi_core.HYDROPHOBIC_PATCH_CUTOFF, metavar="A",
+                        help="3D proximity cutoff for the hydrophobic-patch "
+                             "graph (default: {:.1f} A)".format(
+                                 pi_core.HYDROPHOBIC_PATCH_CUTOFF))
+    parser.add_argument("--hydrophobic-min-residues", type=int,
+                        default=pi_core.HYDROPHOBIC_MIN_RESIDUES, metavar="N",
+                        help="Minimum residues in a reported hydrophobic patch "
+                             "(default: {})".format(
+                                 pi_core.HYDROPHOBIC_MIN_RESIDUES))
+    parser.add_argument("--hydrophobic-scale",
+                        choices=pi_core.HYDROPHOBIC_SCALES, default="tap_kd",
+                        help="Hydrophobicity scale for hydrophobic patches "
+                             "(default: tap_kd; kd_raw = raw Kyte-Doolittle, "
+                             "where W/Y are not hydrophobic nodes)")
+    parser.add_argument("--hydrophobic-risk",
+                        choices=pi_core.HYDROPHOBIC_RISK_MODES,
+                        default="calibrated",
+                        help="Hydrophobic risk labels: calibrated (only with a "
+                             "hydrophobic calibration block; default), prior "
+                             "(explicitly enable the uncalibrated 0.50/2.00 "
+                             "prior), none (descriptive only)")
     parser.add_argument("--temperature", type=float, default=298.15, metavar="K",
                         help="Temperature for the Debye-Huckel screening "
                              "(default: 298.15 K)")
@@ -1141,8 +1417,10 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
     parser.add_argument("--patch-calibration", default=None, metavar="FILE",
                         help="JSON file with local patch risk bands "
                              "({'positive': {...}, 'negative': {...}, "
-                             "'cdr_factor': 1.25}); replaces the documented "
-                             "default bands")
+                             "'hydrophobic': {'elevated': ..., 'high': ...}, "
+                             "'cdr_factor': 1.25}); a complete hydrophobic "
+                             "block is required to calibrate hydrophobic "
+                             "risk labels")
     parser.add_argument("--max-patches", type=int, default=12,
                         help="Patches shown in text/Markdown; 0 = all (default: 12)")
     parser.add_argument("--ionizable", action="store_true",
@@ -1205,6 +1483,11 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
                 patch_calibration=patch_calibration,
                 provenance_override=args.provenance,
                 patch_cutoff=args.patch_cutoff,
+                hydrophobic_exposure_cutoff=args.hydrophobic_exposure_cutoff,
+                hydrophobic_cutoff=args.hydrophobic_cutoff,
+                hydrophobic_min_residues=args.hydrophobic_min_residues,
+                hydrophobic_scale=args.hydrophobic_scale,
+                hydrophobic_risk=args.hydrophobic_risk,
                 temperature=args.temperature,
                 propka_inactive_threshold=args.propka_inactive_threshold,
             )
@@ -1246,9 +1529,14 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
                     name=args.name or pdb_path.stem,
                     patch_calibration=patch_calibration,
                     provenance_override=args.provenance,
-                patch_cutoff=args.patch_cutoff,
-                temperature=args.temperature,
-                propka_inactive_threshold=args.propka_inactive_threshold,
+                    patch_cutoff=args.patch_cutoff,
+                    hydrophobic_exposure_cutoff=args.hydrophobic_exposure_cutoff,
+                    hydrophobic_cutoff=args.hydrophobic_cutoff,
+                    hydrophobic_min_residues=args.hydrophobic_min_residues,
+                    hydrophobic_scale=args.hydrophobic_scale,
+                    hydrophobic_risk=args.hydrophobic_risk,
+                    temperature=args.temperature,
+                    propka_inactive_threshold=args.propka_inactive_threshold,
                 )
             except Exception as exc:
                 print("  ERROR: {}".format(exc), file=sys.stderr)
@@ -1336,8 +1624,11 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
         if args.csv or args.all_formats:
             summary = os.path.join(args.output, "{}_pi.csv".format(stem))
             patches = os.path.join(args.output, "{}_pi_patches.csv".format(stem))
-            save_csv_reports(result, summary, patches)
-            print("  CSV reports saved: {}, {}".format(summary, patches))
+            hydro_patches = os.path.join(
+                args.output, "{}_pi_hydrophobic_patches.csv".format(stem))
+            save_csv_reports(result, summary, patches, hydro_patches)
+            print("  CSV reports saved: {}, {}, {}".format(
+                summary, patches, hydro_patches))
 
     if len(results) > 1 and (args.json or args.all_formats):
         combined = os.path.join(args.output, "combined_pi_results.json")
@@ -1364,8 +1655,15 @@ pKa sets: Bjellqvist (ExPASy), IPC_protein, EMBOSS, Sillero, Nozaki_Tanford.
                 "structure_quality": r.get("structure_quality", {}),
                 "tap": r.get("tap", {}),
                 "patch_calibration": r.get("patch_calibration", {}),
-                "n_patches": len(r.get("patches", []) or []),
+                "n_patches": _len_of(r.get("patches")),
                 "patches": r.get("patches", []),
+                "n_hydrophobic_patches": _len_of(
+                    r.get("hydrophobic_patches")),
+                "hydrophobic_patch_parameters": r.get(
+                    "hydrophobic_patch_parameters", {}),
+                "hydrophobic_patches": r.get("hydrophobic_patches", []),
+                "hydrophobic_sensitivity": r.get(
+                    "hydrophobic_sensitivity", []),
                 "recommendations": r.get("recommendations", []),
                 "warnings": r.get("warnings", []),
             } for r in results], fh, indent=2, ensure_ascii=False)
