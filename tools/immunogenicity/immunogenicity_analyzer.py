@@ -49,6 +49,13 @@ from immunogenicity.backends import (
 
 STRONG_THRESHOLD = DEFAULT_STRONG_THRESHOLD
 WEAK_THRESHOLD = DEFAULT_WEAK_THRESHOLD
+RELATIVE_SCORE_SEMANTICS = (
+    "percent of reference mean peptide-window score; >100 means higher than reference")
+ABSOLUTE_SCORE_SEMANTICS = (
+    "absolute mean peptide-window score (0-100); no reference or donor was supplied")
+MIXED_SCORE_SEMANTICS = (
+    "mixed: relative for chains with reference/donor; absolute (0-100) for "
+    "chains without; see per-chain score_semantics")
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +414,7 @@ def analyze_immunogenicity(
         "mhc_backend": mhc_backend.name,
         "strong_threshold": strong_threshold,
         "weak_threshold": weak_threshold,
-        "score_semantics": "percent of reference mean peptide-window score; >100 means higher than reference",
+        "score_semantics": RELATIVE_SCORE_SEMANTICS,
         "chains": {},
     }
 
@@ -507,13 +514,28 @@ def analyze_immunogenicity(
                 print(f"    {vname}: score={imm_score}, strong={metrics['n_strong']}, "
                       f"density={metrics['density']:.3f}")
 
+        chain_has_reference = bool(reference_name) or donor_source not in ("none", "")
         all_results["chains"][chain_type] = {
             "variants": {k: asdict(v) for k, v in variant_analyses.items()},
             "donor_metrics": donor_metrics,
             "reference_name": reference_name,
             "reference_source": donor_source,
             "reference_length": len(donor_seq),
+            "score_semantics": (
+                RELATIVE_SCORE_SEMANTICS if chain_has_reference
+                else ABSOLUTE_SCORE_SEMANTICS),
         }
+
+    ref_flags = [
+        bool(c.get("reference_name")) or c.get("reference_source") not in (None, "", "none")
+        for c in all_results["chains"].values()
+    ]
+    if not ref_flags or not any(ref_flags):
+        all_results["score_semantics"] = ABSOLUTE_SCORE_SEMANTICS
+    elif not all(ref_flags):
+        all_results["score_semantics"] = MIXED_SCORE_SEMANTICS
+    else:
+        all_results["score_semantics"] = RELATIVE_SCORE_SEMANTICS
 
     return all_results
 

@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import json
 import re
 import sys
 import os
@@ -540,6 +541,8 @@ def main():
     parser.add_argument("--vl", help="VL sequence (amino acids)")
     parser.add_argument("--db-dir", help="Germline database directory")
     parser.add_argument("--top", type=int, default=10, help="Number of top germlines to show")
+    parser.add_argument("--json", action="store_true", help="Write JSON report")
+    parser.add_argument("--output", "-o", default="outputs/humanness", help="Output directory for JSON report")
     args = parser.parse_args()
 
     if not args.vh and not args.vl and not args.input:
@@ -587,6 +590,7 @@ def main():
     print("  [INFO] IMGT evaluation enabled (ANARCI + IMGT germline DB)")
 
     evaluated = []
+    json_records = []
     for name, chain_type, seq, numbered in sequences:
         try:
             scored, numbered = evaluate_sequence(
@@ -615,6 +619,26 @@ def main():
 
         evaluated.append((name, chain_type, seq, scored, numbered, scored_imgt))
 
+        kabat_gene, kabat_scores = scored[0]
+        imgt_gene, imgt_scores = scored_imgt[0]
+        json_records.append({
+            "name": name,
+            "chain_type": chain_type,
+            "sequence_length": len(seq),
+            "kabat": {
+                "best_gene": kabat_gene.gene_id,
+                "scores": kabat_scores,
+                "classification": classify_humanization_level(
+                    kabat_scores["fr_identity"]),
+            },
+            "imgt": {
+                "best_gene": imgt_gene.gene_id,
+                "scores": imgt_scores,
+                "classification": classify_humanization_level(
+                    imgt_scores["fr_identity"]),
+            },
+        })
+
     # Combined summary for Fab
     if any(c == "H" for _, c, _, _, _, _ in evaluated) and \
             any(c == "L" for _, c, _, _, _, _ in evaluated):
@@ -641,6 +665,24 @@ def main():
 
         print(f"\n  Note: IMGT-based evaluation is used for WHO/INN/USAN drug naming.")
         print(f"  Kabat-based evaluation is for internal pipeline use.")
+
+    if args.json:
+        os.makedirs(args.output, exist_ok=True)
+        if args.input:
+            stem = os.path.splitext(os.path.basename(args.input))[0]
+        else:
+            stem = "query"
+        output_path = os.path.join(args.output, f"{stem}_humanness.json")
+        payload = {
+            "tool": "tools/humanness_score/evaluate_humanness.py",
+            "input": args.input or "",
+            "results": json_records,
+            "errors": [{"name": name, "error": message}
+                       for name, message in errors],
+        }
+        with open(output_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+        print(f"  JSON report saved: {output_path}")
 
     return 1 if errors else 0
 

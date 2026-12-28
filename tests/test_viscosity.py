@@ -67,6 +67,12 @@ def test_chain_parsing_and_safe_names():
     check(mapping["mAb_A"] == "mAb_A", "valid name unchanged")
     check(mapping["mAb B"] != "mAb B", "invalid name sanitized")
     check(len(set(mapping.values())) == 3, "safe names unique")
+    numeric = vp.safe_names(["119", "007", "1-2"])
+    check(numeric["119"] != "119", "pure numeric name must be sanitized")
+    check(not numeric["119"].isdigit(), "safe numeric name must remain a string")
+    check(not numeric["007"].isdigit(), "leading-zero numeric name must be sanitized")
+    check(numeric["1-2"] == "1-2" or not numeric["1-2"].isdigit(),
+          "hyphenated numeric name is already string-safe")
 
 
 def test_chain_grouping_with_space_headers():

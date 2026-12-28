@@ -324,7 +324,7 @@ python3 tools/immunogenicity/structural_risk.py \
 
 ### Step 4: Interpret results
 
-- **Score**: percent of reference mean; `100%` = same as reference; values **above 100%** mean higher predicted presentation. With `--structural-risk`, both variant and reference means are structurally adjusted.
+- **Score**: percent of reference mean; `100%` = same as reference; values **above 100%** mean higher predicted presentation. With `--structural-risk`, both variant and reference means are structurally adjusted. When no donor or reference variant is supplied, the score is the absolute mean peptide-window score on a 0-100 scale, and the report says so explicitly.
 - **Strong / Weak**: number of **peptide windows** at/above the strong or weak threshold (not residue counts)
 - **Density**: `(strong + weak) / total peptide windows`
 - **ΔEPI**: epitope score change at back-mutated positions (negative = reduced)

@@ -37,6 +37,11 @@ python3 tools/humanness_score/evaluate_humanness.py \
 python3 tools/humanness_score/evaluate_humanness.py \
     --vh EVQLVESGGGLVQPGGSLRLSCAASGFTFTDYTMHWVRQAPGKGLEWVARIYPTNGYTRYADSVKGRFTISADTSKNTAYLQMNSLRAEDTAVYYCARMDYWGQGTLVTVSS \
     --vl DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIK
+
+# Machine-readable JSON report
+python3 tools/humanness_score/evaluate_humanness.py \
+    --input data/examples/mouse_4d5_fab.fasta \
+    --json --output outputs/humanness
 ```
 
 ### Batch Processing (Word Reports)
@@ -110,6 +115,10 @@ python3 tools/humanness_score/generate_all_reports.py \
   Humanization estimate: Academic: likely Humanized-like
   (Academic estimate only; official USAN/INN naming requires manufacturing-process knowledge)
 ```
+
+### JSON Reports
+
+`--json` writes `<stem>_humanness.json` under `--output` (default `outputs/humanness`). It contains per-chain Kabat/IMGT best germline, FR/CDR/overall identity, coverage and academic classification.
 
 ### Word Reports
 

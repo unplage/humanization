@@ -188,7 +188,11 @@ def safe_names(names: List[str]) -> Dict[str, str]:
     used = set()
     mapping: Dict[str, str] = {}
     for index, name in enumerate(names):
-        if re.fullmatch(r"[A-Za-z0-9_-]+", name or ""):
+        # Pure numeric names are parsed as integers by pandas when the
+        # DeepViscosity CSV is read, which turns SeqRecord.id into an int and
+        # makes Biopython raise "id argument should be a string".  Require a
+        # leading letter/underscore so the CSV column stays a string.
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name or ""):
             candidate = name
         else:
             candidate = "q%d" % index

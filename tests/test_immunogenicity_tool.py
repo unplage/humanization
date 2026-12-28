@@ -114,6 +114,26 @@ def test_heuristic_end_to_end():
         # Score should be 100 (reference vs itself)
         assert v['immunogenicity_score'] == 100.0
 
+def test_absolute_semantics_without_reference():
+    """No reference/donor means scores are absolute 0-100, not relative."""
+    with tempfile.TemporaryDirectory() as td:
+        fasta = os.path.join(td, "no_ref.fasta")
+        with open(fasta, 'w') as f:
+            f.write(">H|sample|test\nEVQLVQSGAEVKKPGASVKVSCKASGYTFTDYNWVRQAPGQGLEWMGG\n")
+            f.write(">L|sample|test\nDIQMTQSPSSLSASVGDRVTITCKASQNVGTNVAWYQQKPGKAPKLLIY\n")
+        res = analyze_immunogenicity(
+            input_path=fasta,
+            outdir=td,
+            backend_name="heuristic",
+            alleles=["DRB1*01:01"],
+            pep_len=15,
+            verbose=False,
+        )
+    assert res["score_semantics"].startswith("absolute mean peptide-window"), res["score_semantics"]
+    for chain in ("H", "L"):
+        assert res["chains"][chain]["score_semantics"].startswith("absolute mean peptide-window")
+
+
 
 def test_structural_adjustment_weighting():
     """calculate_adjustment_factor: core=1.0, flank=0.5; no tier weight."""
@@ -205,6 +225,7 @@ if __name__ == '__main__':
         test_reference_variant_exact,
         test_alignment_poi,
         test_heuristic_end_to_end,
+        test_absolute_semantics_without_reference,
         test_structural_adjustment_weighting,
         test_filter_backmutations_variant_specific,
         test_rel_sasa_weight,
